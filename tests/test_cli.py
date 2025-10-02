@@ -1,0 +1,182 @@
+import unittest
+import os
+import subprocess
+import shutil
+import sqlite3
+from fileservice import config
+from fileservice import logger
+from fileservice import database
+from fileservice.local_storage import LocalStorage
+
+class TestFileServiceCLI(unittest.TestCase):
+
+    def run_cli_command(self, command):
+        """Helper function to run CLI commands."""
+        # We need to capture stderr as well since the logger writes to it
+        return subprocess.run(
+            ['python3', '-m', 'fileservice.cli'] + command,
+            capture_output=True,
+            text=True
+        )
+
+    def setUp(self):
+        """Set up the test environment."""
+        # Configure a test key and log level
+        self.secret_key = "test-key"
+        self.run_cli_command(['configure', '--key', self.secret_key, '--log-level', 'DEBUG'])
+
+        # Create a test file
+        self.test_file_path = 'test_upload.txt'
+        self.test_file_content = "This is a test for uploading."
+        with open(self.test_file_path, 'w') as f:
+            f.write(self.test_file_content)
+
+    def tearDown(self):
+        """Clean up after tests."""
+        # Test files created during tests
+        test_files = [
+            self.test_file_path, 'test_update.txt',
+            'downloaded_test.txt', 'downloaded_updated.txt',
+            'resumable_test.txt'
+        ]
+        for f in test_files:
+            if os.path.exists(f):
+                os.remove(f)
+
+        # Clean up config directory and its contents (config, log file, db)
+        if os.path.exists(config.CONFIG_DIR):
+            shutil.rmtree(config.CONFIG_DIR)
+
+        # Clean up uploads directory
+        uploads_dir = 'uploads'
+        if os.path.exists(uploads_dir):
+            shutil.rmtree(uploads_dir)
+
+    def test_upload_and_list(self):
+        """Test uploading a file and then listing it."""
+        # Upload
+        result = self.run_cli_command(['upload', self.test_file_path, '--secret-key', self.secret_key])
+        # The primary output is now in the log, but we can check the final echo
+        self.assertIn("SHA-256 Checksum", result.stdout)
+        self.assertEqual(result.returncode, 0)
+
+        # List
+        result = self.run_cli_command(['list'])
+        self.assertIn('test_upload.txt', result.stdout)
+        self.assertEqual(result.returncode, 0)
+
+    def test_download(self):
+        """Test downloading a file."""
+        self.run_cli_command(['upload', self.test_file_path, '--secret-key', self.secret_key])
+
+        downloaded_file_path = 'downloaded_test.txt'
+        result = self.run_cli_command(['download', 'test_upload.txt', '--output', downloaded_file_path])
+        self.assertIn("downloaded successfully", result.stderr) # Log output goes to stderr
+        self.assertEqual(result.returncode, 0)
+
+        with open(downloaded_file_path, 'r') as f:
+            content = f.read()
+        self.assertEqual(content, self.test_file_content)
+
+    def test_delete(self):
+        """Test deleting a file."""
+        self.run_cli_command(['upload', self.test_file_path, '--secret-key', self.secret_key])
+
+        result = self.run_cli_command(['delete', 'test_upload.txt', '--secret-key', self.secret_key])
+        self.assertIn("deleted successfully", result.stderr) # Log output goes to stderr
+        self.assertEqual(result.returncode, 0)
+
+        result = self.run_cli_command(['list'])
+        self.assertNotIn('test_upload.txt', result.stdout)
+        self.assertIn("No files have been uploaded yet", result.stdout)
+
+    def test_update(self):
+        """Test updating a file."""
+        self.run_cli_command(['upload', self.test_file_path, '--secret-key', self.secret_key])
+
+        update_file_path = 'test_update.txt'
+        update_content = "This is the updated content."
+        with open(update_file_path, 'w') as f:
+            f.write(update_content)
+
+        result = self.run_cli_command(['update', 'test_upload.txt', update_file_path, '--secret-key', self.secret_key])
+        self.assertIn("updated successfully", result.stderr) # Log output goes to stderr
+        self.assertEqual(result.returncode, 0)
+
+        downloaded_file_path = 'downloaded_updated.txt'
+        self.run_cli_command(['download', 'test_upload.txt', '--output', downloaded_file_path])
+
+        with open(downloaded_file_path, 'r') as f:
+            content = f.read()
+        self.assertEqual(content, update_content)
+
+    def test_logging(self):
+        """Test that commands are logged to the log file."""
+        # Run a command that generates logs
+        self.run_cli_command(['upload', self.test_file_path, '--secret-key', self.secret_key])
+
+        # Check if the log file was created
+        log_file_path = os.path.join(config.CONFIG_DIR, logger.LOG_FILE_NAME)
+        self.assertTrue(os.path.exists(log_file_path))
+
+        # Check for expected log content
+        with open(log_file_path, 'r') as f:
+            log_content = f.read()
+
+        self.assertIn("File 'test_upload.txt' finalized and ready for download", log_content)
+        # Check that debug messages are present since we set the level to DEBUG
+        self.assertIn("DEBUG", log_content)
+
+    def test_resumable_upload(self):
+        """Test that an interrupted upload can be resumed."""
+        # 1. Setup: Create a file and a partial upload state
+        resumable_file_path = 'resumable_test.txt'
+        chunk_content = "This is one single chunk of data designed to test resume. "
+        file_content = chunk_content * 3
+        with open(resumable_file_path, 'w') as f:
+            f.write(file_content)
+
+        chunk_size = len(chunk_content)
+        total_size = len(file_content)
+
+        # Manually create the partial upload state
+        conn = database.get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            'INSERT INTO uploads_in_progress (filename, total_size, chunk_size) VALUES (?, ?, ?)',
+            (os.path.basename(resumable_file_path), total_size, chunk_size)
+        )
+        conn.commit()
+        upload_id = cursor.lastrowid
+
+        # Simulate that the first chunk was uploaded
+        storage = LocalStorage()
+        first_chunk_data = file_content[:chunk_size].encode('utf-8')
+        storage.save_chunk(upload_id, 0, first_chunk_data)
+        cursor.execute(
+            'INSERT INTO uploaded_chunks (upload_id, chunk_number, checksum) VALUES (?, ?, ?)',
+            (upload_id, 0, 'dummy-checksum')
+        )
+        conn.commit()
+        conn.close()
+
+        # 2. Action: Run the upload command again
+        result = self.run_cli_command(['upload', resumable_file_path, '--secret-key', self.secret_key, '--chunk-size', str(chunk_size)])
+
+        # 3. Assertions
+        self.assertIn("Resuming previous upload", result.stderr)
+
+        final_file_path = os.path.join('uploads', os.path.basename(resumable_file_path))
+        self.assertTrue(os.path.exists(final_file_path))
+        with open(final_file_path, 'r') as f:
+            final_content = f.read()
+        self.assertEqual(final_content, file_content)
+
+        conn = database.get_db_connection()
+        in_progress = conn.execute('SELECT * FROM uploads_in_progress WHERE filename = ?', (os.path.basename(resumable_file_path),)).fetchone()
+        self.assertIsNone(in_progress)
+        conn.close()
+
+if __name__ == '__main__':
+    unittest.main()
