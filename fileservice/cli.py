@@ -8,6 +8,7 @@ from . import config
 from . import database
 from . import logger
 from . import encryption
+from . import throttler
 from .local_storage import LocalStorage, UPLOADS_DIR
 
 
@@ -21,9 +22,10 @@ def cli(ctx):
 
 @cli.command()
 @click.option('--key', help='The secret key to configure. If not provided, you will be prompted.')
-@click.option('--log-level', type=click.Choice(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'], case_sensitive=False), default='INFO', help='Set the logging level.')
+@click.option('--log-level', type=click.Choice(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'], case_sensitive=False), help='Set the logging level.')
+@click.option('--default-limit', help='Set a default speed limit for all transfers (e.g., "1.5MB/s"). Use "0" to remove the limit.')
 @click.pass_context
-def configure(ctx, key, log_level):
+def configure(ctx, key, log_level, default_limit):
     """Configures the secret key and other settings for the service."""
     log = ctx.obj['logger']
     cfg = config.get_config()
@@ -45,10 +47,27 @@ def configure(ctx, key, log_level):
         cfg['owner']['secret_key_hash'] = hashed_key
         log.info("Secret key configured successfully.")
 
-    if 'logging' not in cfg:
-        cfg['logging'] = {}
-    cfg['logging']['level'] = log_level
-    log.info(f"Log level set to {log_level}.")
+    if log_level:
+        if 'logging' not in cfg:
+            cfg['logging'] = {}
+        cfg['logging']['level'] = log_level
+        log.info(f"Log level set to {log_level}.")
+
+    if default_limit is not None:
+        try:
+            # Validate the format before saving, allow "0" to mean no limit.
+            if default_limit == "0":
+                limit_bytes = 0
+            else:
+                limit_bytes = throttler.parse_speed_limit(default_limit)
+
+            if 'transfer' not in cfg:
+                cfg['transfer'] = {}
+            cfg['transfer']['default_limit'] = default_limit
+            log.info(f"Default speed limit set to {default_limit}.")
+        except ValueError as e:
+            log.error(f"Invalid speed limit format: {e}")
+            return
 
     config.save_config(cfg)
 
@@ -68,14 +87,17 @@ def is_owner(secret_key):
     return hashed_key == cfg['owner']['secret_key_hash']
 
 
+import io
+
 @cli.command()
 @click.argument('filepath', type=click.Path(exists=True))
 @click.option('--secret-key', help='The secret key for owner operations.')
 @click.option('--chunk-size', default=1024 * 1024, help='Chunk size in bytes for uploading large files (default: 1MB).')
 @click.option('--encrypt', is_flag=True, default=False, help='Encrypt the file before uploading.')
 @click.option('--tags', help='A comma-separated list of tags to add to the file.')
+@click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
 @click.pass_context
-def upload(ctx, filepath, secret_key, chunk_size, encrypt, tags):
+def upload(ctx, filepath, secret_key, chunk_size, encrypt, tags, limit):
     """
     Uploads a file with support for resumable, chunked transfers.
     """
@@ -95,8 +117,23 @@ def upload(ctx, filepath, secret_key, chunk_size, encrypt, tags):
         conn.close()
         return
 
+    cfg = config.get_config()
+    limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
+
+    try:
+        limit_bps = throttler.parse_speed_limit(limit_str)
+    except ValueError as e:
+        log.error(e)
+        return
+
     with open(filepath, 'rb') as f:
-        original_data = f.read()
+        throttled_stream = throttler.ThrottledReader(f, limit_bps)
+        if limit_bps > 0:
+            log.info(f"Reading file with a speed limit of {limit_str}...")
+        else:
+            log.info("Reading file...")
+        original_data = throttled_stream.read()
+        log.info("Finished reading file.")
 
     file_data_to_upload = None
     if encrypt:
@@ -209,8 +246,9 @@ def upload(ctx, filepath, secret_key, chunk_size, encrypt, tags):
 @click.argument('filename')
 @click.option('--output', help="The path to save the downloaded file.")
 @click.option('--secret-key', help='The secret key for decryption if the file is encrypted.')
+@click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
 @click.pass_context
-def download(ctx, filename, output, secret_key):
+def download(ctx, filename, output, secret_key, limit):
     """Downloads a file."""
     log = ctx.obj['logger']
     conn = database.get_db_connection()
@@ -260,9 +298,32 @@ def download(ctx, filename, output, secret_key):
     else:
         decrypted_data = file_data
 
+    cfg = config.get_config()
+    limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
+
+    try:
+        limit_bps = throttler.parse_speed_limit(limit_str)
+    except ValueError as e:
+        log.error(e)
+        return
+
     save_path = output if output else filename
     with open(save_path, 'wb') as f:
-        f.write(decrypted_data)
+        data_stream = io.BytesIO(decrypted_data)
+        throttled_stream = throttler.ThrottledReader(data_stream, limit_bps)
+
+        if limit_bps > 0:
+            log.info(f"Downloading file with a speed limit of {limit_str}...")
+        else:
+            log.info("Downloading file...")
+
+        with tqdm(total=len(decrypted_data), unit='B', unit_scale=True, desc=f"Downloading {filename}") as pbar:
+            while True:
+                chunk = throttled_stream.read(4096)
+                if not chunk:
+                    break
+                f.write(chunk)
+                pbar.update(len(chunk))
 
     log.info(f"File '{filename}' downloaded successfully to '{save_path}'.")
 

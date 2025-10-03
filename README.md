@@ -11,6 +11,7 @@ This is a command-line interface (CLI) for a simple file uploading and sharing s
 - **End-to-End Encryption**: Optional client-side encryption using AES-GCM ensures that files can be stored securely.
 - **Resumable Uploads**: Large files are uploaded in chunks. If an upload is interrupted, it can be automatically resumed.
 - **File Tagging and Searching**: Add tags to files on upload or afterwards, and search for files based on a combination of tags.
+- **Bandwidth Throttling**: Control upload and download speeds with a global or per-transfer limit.
 - **Structured Logging**: All operations are logged to a file (`~/.fileservice/app.log`), with a configurable log level for easier debugging.
 
 ## Installation
@@ -39,13 +40,13 @@ python3 -m fileservice.cli configure
 ```
 You will be prompted to enter and confirm your secret key. This will be stored securely in a configuration file in your home directory (`~/.fileservice/config`).
 
-Alternatively, for non-interactive setup, you can provide the key as an argument. You can also set the logging level during configuration.
+Alternatively, for non-interactive setup, you can provide the key as an argument. You can also set the logging level and a default transfer speed limit during configuration.
 
 ```bash
-python3 -m fileservice.cli configure --key "your-super-secret-key" --log-level DEBUG
+python3 -m fileservice.cli configure --key "your-super-secret-key" --log-level DEBUG --default-limit "1.5MB/s"
 ```
 
-This command configures your secret key and sets the application's logging level to `DEBUG` for more detailed output. Logs are stored in `~/.fileservice/app.log`.
+This command configures your secret key, sets the logging level, and applies a default speed limit to all transfers. Logs are stored in `~/.fileservice/app.log`.
 
 ## Usage
 
@@ -53,10 +54,10 @@ This command configures your secret key and sets the application's logging level
 
 These commands require the `--secret-key` option.
 
-- **Upload a file (with optional encryption and tags):**
-  The `upload` command automatically handles large files by splitting them into chunks. If the upload is interrupted, simply run the same command again to resume it. You can also add tags and enable encryption.
+- **Upload a file (with optional encryption, tags, and speed limit):**
+  The `upload` command automatically handles large files by splitting them into chunks. If the upload is interrupted, simply run the same command again to resume it. You can also add tags, enable encryption, and set a specific speed limit for the transfer.
   ```bash
-  python3 -m fileservice.cli upload <path/to/your/file.txt> --secret-key "your-key" --encrypt --tags "work,draft"
+  python3 -m fileservice.cli upload <path/to/your/file.txt> --secret-key "your-key" --encrypt --tags "work,draft" --limit "500KB/s"
   ```
 
 - **Update a file (with optional encryption):**
@@ -89,13 +90,13 @@ These commands can be run by any user.
   ```
 
 - **Download a file:**
-  If a file is encrypted (indicated by a 🔒 icon in the `list` command), you must provide the `--secret-key` to decrypt and download it.
+  If a file is encrypted (indicated by a 🔒 icon in the `list` command), you must provide the `--secret-key` to decrypt and download it. You can also set a speed limit for the transfer.
   ```bash
   # For public files
-  python3 -m fileservice.cli download <public-file.txt> --output path/to/save/file
+  python3 -m fileservice.cli download <public-file.txt> --output path/to/save/file --limit "2MB/s"
 
   # For encrypted files
-  python3 -m fileservice.cli download <encrypted-file.txt> --secret-key "your-key" --output path/to/save/file
+  python3 -m fileservice.cli download <encrypted-file.txt> --secret-key "your-key" --output path/to/save/file --limit "2MB/s"
   ```
 
 - **Search for files by tags:**

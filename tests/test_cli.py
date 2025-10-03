@@ -3,6 +3,7 @@ import os
 import subprocess
 import shutil
 import sqlite3
+import time
 from fileservice import config
 from fileservice import logger
 from fileservice import database
@@ -15,6 +16,7 @@ class TestFileServiceCLI(unittest.TestCase):
         # Test files created during tests
         test_files = [
             'test_upload.txt', 'test_update.txt', 'tagging_test_file.txt',
+            'throttling_test.bin', 'downloaded_throttled.bin',
             'downloaded_test.txt', 'downloaded_updated.txt',
             'resumable_test.txt', 'secret_file.txt', 'decrypted_secret.txt'
         ]
@@ -245,6 +247,42 @@ class TestFileServiceCLI(unittest.TestCase):
         # 6. Search for the file with the removed tag (should fail)
         result = self.run_cli_command(['search', '--tag', 'work', '--tag', 'draft'])
         self.assertIn("No files found", result.stdout)
+
+    def test_throttling(self):
+        """Test that bandwidth throttling slows down transfers."""
+        # Create a larger file to make throttling more noticeable
+        file_path = 'throttling_test.bin'
+        file_size = 200 * 1024  # 200KB
+        with open(file_path, 'wb') as f:
+            f.write(os.urandom(file_size))
+
+        # 1. Time the upload without a limit
+        start_time_unlimited = time.monotonic()
+        self.run_cli_command(['upload', file_path, '--secret-key', self.secret_key])
+        end_time_unlimited = time.monotonic()
+        duration_unlimited = end_time_unlimited - start_time_unlimited
+
+        # Reset state by deleting the file
+        self.run_cli_command(['delete', file_path, '--secret-key', self.secret_key])
+
+        # 2. Time the upload with a slow limit
+        start_time_limited = time.monotonic()
+        self.run_cli_command(['upload', file_path, '--secret-key', self.secret_key, '--limit', '100KB/s'])
+        end_time_limited = time.monotonic()
+        duration_limited = end_time_limited - start_time_limited
+
+        # 3. Assert that the limited upload was significantly slower
+        self.assertGreater(duration_limited, duration_unlimited, "Throttled upload should be slower than unlimited upload.")
+        self.assertGreater(duration_limited, 1.5, "Throttled 200KB upload at 100KB/s should take at least 1.5s.")
+
+        # 4. Test download throttling as well
+        download_path = 'downloaded_throttled.bin'
+        start_time_dl_limited = time.monotonic()
+        self.run_cli_command(['download', file_path, '--output', download_path, '--limit', '100KB/s'])
+        end_time_dl_limited = time.monotonic()
+        duration_dl_limited = end_time_dl_limited - start_time_dl_limited
+
+        self.assertGreater(duration_dl_limited, 1.5, "Throttled 200KB download at 100KB/s should take at least 1.5s.")
 
 if __name__ == '__main__':
     unittest.main()
