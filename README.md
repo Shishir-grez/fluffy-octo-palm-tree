@@ -8,6 +8,7 @@ This is a command-line interface (CLI) for a simple file uploading and sharing s
 - **Public Downloads**: Anyone can list and download files.
 - **File Integrity**: All files are stored with a SHA-256 checksum to ensure integrity upon download.
 - **Extendable Storage**: The service is built with a storage abstraction, making it easy to add cloud storage backends like AWS S3 in the future.
+- **End-to-End Encryption**: Optional client-side encryption using AES-GCM ensures that files can be stored securely.
 - **Resumable Uploads**: Large files are uploaded in chunks. If an upload is interrupted, it can be automatically resumed.
 - **Structured Logging**: All operations are logged to a file (`~/.fileservice/app.log`), with a configurable log level for easier debugging.
 
@@ -51,15 +52,15 @@ This command configures your secret key and sets the application's logging level
 
 These commands require the `--secret-key` option.
 
-- **Upload a file:**
-  The `upload` command automatically handles large files by splitting them into chunks. If the upload is interrupted, simply run the same command again to resume it. You can also customize the chunk size.
+- **Upload a file (with optional encryption):**
+  The `upload` command automatically handles large files by splitting them into chunks. If the upload is interrupted, simply run the same command again to resume it. You can also add the `--encrypt` flag to encrypt the file before it leaves your machine.
   ```bash
-  python3 -m fileservice.cli upload <path/to/your/file.txt> --secret-key "your-key" --chunk-size 2097152
+  python3 -m fileservice.cli upload <path/to/your/file.txt> --secret-key "your-key" --encrypt
   ```
 
-- **Update a file:**
+- **Update a file (with optional encryption):**
   ```bash
-  python3 -m fileservice.cli update <filename-on-service> <path/to/new/file.txt> --secret-key "your-key"
+  python3 -m fileservice.cli update <filename-on-service> <path/to/new/file.txt> --secret-key "your-key" --encrypt
   ```
 
 - **Delete a file:**
@@ -77,12 +78,13 @@ These commands can be run by any user.
   ```
 
 - **Download a file:**
+  If a file is encrypted (indicated by a 🔒 icon in the `list` command), you must provide the `--secret-key` to decrypt and download it.
   ```bash
-  python3 -m fileservice.cli download <filename-on-service>
-  ```
-  You can also specify an output path:
-  ```bash
-  python3 -m fileservice.cli download <filename-on-service> --output <path/to/save/file>
+  # For public files
+  python3 -m fileservice.cli download <public-file.txt> --output path/to/save/file
+
+  # For encrypted files
+  python3 -m fileservice.cli download <encrypted-file.txt> --secret-key "your-key" --output path/to/save/file
   ```
 
 ## Development

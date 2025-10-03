@@ -29,6 +29,13 @@ def init_db():
         )
     ''')
 
+    # Add 'is_encrypted' column to the 'files' table if it doesn't already exist.
+    try:
+        cursor.execute('ALTER TABLE files ADD COLUMN is_encrypted BOOLEAN NOT NULL DEFAULT 0')
+    except sqlite3.OperationalError:
+        # This error occurs if the column already exists, which is fine.
+        pass
+
     # Create 'uploads_in_progress' table for partial uploads
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS uploads_in_progress (

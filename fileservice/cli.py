@@ -7,6 +7,7 @@ from tqdm import tqdm
 from . import config
 from . import database
 from . import logger
+from . import encryption
 from .local_storage import LocalStorage, UPLOADS_DIR
 
 
@@ -27,7 +28,6 @@ def configure(ctx, key, log_level):
     log = ctx.obj['logger']
     cfg = config.get_config()
 
-    # Configure secret key
     if key:
         secret_key = key
     else:
@@ -45,7 +45,6 @@ def configure(ctx, key, log_level):
         cfg['owner']['secret_key_hash'] = hashed_key
         log.info("Secret key configured successfully.")
 
-    # Configure logging
     if 'logging' not in cfg:
         cfg['logging'] = {}
     cfg['logging']['level'] = log_level
@@ -53,7 +52,6 @@ def configure(ctx, key, log_level):
 
     config.save_config(cfg)
 
-    # Initialize the database
     database.init_db()
     log.info("Database initialized.")
 
@@ -74,8 +72,9 @@ def is_owner(secret_key):
 @click.argument('filepath', type=click.Path(exists=True))
 @click.option('--secret-key', help='The secret key for owner operations.')
 @click.option('--chunk-size', default=1024 * 1024, help='Chunk size in bytes for uploading large files (default: 1MB).')
+@click.option('--encrypt', is_flag=True, default=False, help='Encrypt the file before uploading.')
 @click.pass_context
-def upload(ctx, filepath, secret_key, chunk_size):
+def upload(ctx, filepath, secret_key, chunk_size, encrypt):
     """
     Uploads a file with support for resumable, chunked transfers.
     """
@@ -85,19 +84,29 @@ def upload(ctx, filepath, secret_key, chunk_size):
         return
 
     filename = os.path.basename(filepath)
-    total_size = os.path.getsize(filepath)
     storage = LocalStorage()
     conn = database.get_db_connection()
     cursor = conn.cursor()
 
-    # 1. Check if the file is already fully uploaded
     existing_file = cursor.execute('SELECT * FROM files WHERE filename = ?', (filename,)).fetchone()
     if existing_file:
         log.warning(f"File '{filename}' already exists and is fully uploaded. Use 'update' to replace it.")
         conn.close()
         return
 
-    # 2. Check for an incomplete upload
+    with open(filepath, 'rb') as f:
+        original_data = f.read()
+
+    file_data_to_upload = None
+    if encrypt:
+        log.info(f"Encrypting file '{filename}'...")
+        encryption_key = encryption.derive_key(secret_key)
+        file_data_to_upload = encryption.encrypt(original_data, encryption_key)
+        log.info("Encryption complete.")
+    else:
+        file_data_to_upload = original_data
+
+    total_size = len(file_data_to_upload)
     upload_session = cursor.execute('SELECT * FROM uploads_in_progress WHERE filename = ?', (filename,)).fetchone()
 
     upload_id = None
@@ -129,30 +138,27 @@ def upload(ctx, filepath, secret_key, chunk_size):
         upload_id = cursor.lastrowid
         log.debug(f"Created new upload session with ID: {upload_id}")
 
-    # 3. Calculate chunks and upload missing ones
     num_chunks = (total_size + chunk_size - 1) // chunk_size
 
     try:
-        with open(filepath, 'rb') as f:
-            with tqdm(total=num_chunks, initial=len(existing_chunks), unit='chunk', desc=f"Uploading {filename}") as pbar:
-                for i in range(num_chunks):
-                    if i in existing_chunks:
-                        continue
+        with tqdm(total=num_chunks, initial=len(existing_chunks), unit='chunk', desc=f"Uploading {filename}") as pbar:
+            for i in range(num_chunks):
+                if i in existing_chunks:
+                    continue
 
-                    f.seek(i * chunk_size)
-                    chunk_data = f.read(chunk_size)
-                    if not chunk_data:
-                        break
+                chunk_data = file_data_to_upload[i * chunk_size : (i + 1) * chunk_size]
+                if not chunk_data:
+                    break
 
-                    chunk_checksum = hashlib.sha256(chunk_data).hexdigest()
-                    storage.save_chunk(upload_id, i, chunk_data)
+                chunk_checksum = hashlib.sha256(chunk_data).hexdigest()
+                storage.save_chunk(upload_id, i, chunk_data)
 
-                    cursor.execute(
-                        'INSERT INTO uploaded_chunks (upload_id, chunk_number, checksum) VALUES (?, ?, ?)',
-                        (upload_id, i, chunk_checksum)
-                    )
-                    conn.commit()
-                    pbar.update(1)
+                cursor.execute(
+                    'INSERT INTO uploaded_chunks (upload_id, chunk_number, checksum) VALUES (?, ?, ?)',
+                    (upload_id, i, chunk_checksum)
+                )
+                conn.commit()
+                pbar.update(1)
 
         log.info("All chunks uploaded. Assembling final file...")
 
@@ -164,18 +170,11 @@ def upload(ctx, filepath, secret_key, chunk_size):
         storage.assemble_chunks(upload_id, num_chunks, filename)
         log.info("File assembled successfully.")
 
-        final_checksum = hashlib.sha256()
-        with open(os.path.join(UPLOADS_DIR, filename), 'rb') as final_f:
-            while True:
-                data = final_f.read(65536)
-                if not data:
-                    break
-                final_checksum.update(data)
-        final_checksum_hex = final_checksum.hexdigest()
+        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
 
         cursor.execute(
-            'INSERT INTO files (filename, size, checksum) VALUES (?, ?, ?)',
-            (filename, total_size, final_checksum_hex)
+            'INSERT INTO files (filename, size, checksum, is_encrypted) VALUES (?, ?, ?, ?)',
+            (filename, total_size, final_checksum, encrypt)
         )
 
         cursor.execute('DELETE FROM uploaded_chunks WHERE upload_id = ?', (upload_id,))
@@ -184,8 +183,8 @@ def upload(ctx, filepath, secret_key, chunk_size):
 
         log.info(f"File '{filename}' finalized and ready for download.")
         click.echo(f"Upload complete for {filename}.")
-        click.echo(f"  Final Size: {total_size} bytes")
-        click.echo(f"  Final SHA-256 Checksum: {final_checksum_hex}")
+        click.echo(f"  Final Size: {total_size} bytes (Encrypted: {encrypt})")
+        click.echo(f"  Final SHA-256 Checksum: {final_checksum}")
 
     except Exception as e:
         log.error(f"An error occurred during upload: {e}")
@@ -197,17 +196,16 @@ def upload(ctx, filepath, secret_key, chunk_size):
 @cli.command()
 @click.argument('filename')
 @click.option('--output', help="The path to save the downloaded file.")
+@click.option('--secret-key', help='The secret key for decryption if the file is encrypted.')
 @click.pass_context
-def download(ctx, filename, output):
+def download(ctx, filename, output, secret_key):
     """Downloads a file."""
     log = ctx.obj['logger']
     conn = database.get_db_connection()
 
-    # Check for a completed file first
     file_meta = conn.execute('SELECT * FROM files WHERE filename = ?', (filename,)).fetchone()
 
     if not file_meta:
-        # If not found, check if it's currently being uploaded
         in_progress = conn.execute('SELECT * FROM uploads_in_progress WHERE filename = ?', (filename,)).fetchone()
         conn.close()
         if in_progress:
@@ -217,6 +215,7 @@ def download(ctx, filename, output):
         return
 
     conn.close()
+
     storage = LocalStorage()
     file_data = storage.load(filename)
     log.debug(f"Loaded file '{filename}' from storage.")
@@ -230,12 +229,30 @@ def download(ctx, filename, output):
         log.error("Error: Checksum mismatch. The downloaded file may be corrupt.")
         return
 
+    log.info("Checksum verified.")
+
+    decrypted_data = None
+    if file_meta['is_encrypted']:
+        log.info(f"File '{filename}' is encrypted. Attempting to decrypt...")
+        if not secret_key:
+            log.error("This file is encrypted. Please provide the --secret-key to decrypt it.")
+            return
+
+        try:
+            encryption_key = encryption.derive_key(secret_key)
+            decrypted_data = encryption.decrypt(file_data, encryption_key)
+            log.info("Decryption successful.")
+        except ValueError as e:
+            log.error(f"Decryption failed: {e}")
+            return
+    else:
+        decrypted_data = file_data
+
     save_path = output if output else filename
     with open(save_path, 'wb') as f:
-        f.write(file_data)
+        f.write(decrypted_data)
 
     log.info(f"File '{filename}' downloaded successfully to '{save_path}'.")
-    log.info(f"Checksum verified: {downloaded_checksum}")
 
 
 @cli.command(name='list')
@@ -245,7 +262,7 @@ def list_files(ctx):
     log = ctx.obj['logger']
     log.debug("Fetching file list from database.")
     conn = database.get_db_connection()
-    files = conn.execute('SELECT filename, size, checksum, upload_date FROM files').fetchall()
+    files = conn.execute('SELECT filename, size, checksum, upload_date, is_encrypted FROM files').fetchall()
     conn.close()
 
     if not files:
@@ -256,7 +273,8 @@ def list_files(ctx):
     click.echo(f"{'Filename':<30} {'Size (bytes)':<15} {'SHA-256 Checksum':<70} {'Upload Date'}")
     click.echo("-" * 130)
     for file in files:
-        click.echo(f"{file['filename']:<30} {file['size']:<15} {file['checksum']:<70} {file['upload_date']}")
+        display_name = f"🔒 {file['filename']}" if file['is_encrypted'] else file['filename']
+        click.echo(f"{display_name:<30} {file['size']:<15} {file['checksum']:<70} {file['upload_date']}")
 
 
 @cli.command()
@@ -296,8 +314,9 @@ def delete(ctx, filename, secret_key):
 @click.argument('filename')
 @click.argument('new_file_path', type=click.Path(exists=True))
 @click.option('--secret-key', help='The secret key for owner operations.')
+@click.option('--encrypt', is_flag=True, help='Encrypt the updated file.')
 @click.pass_context
-def update(ctx, filename, new_file_path, secret_key):
+def update(ctx, filename, new_file_path, secret_key, encrypt):
     """Updates a file with a new one."""
     log = ctx.obj['logger']
     if not is_owner(secret_key):
@@ -313,25 +332,33 @@ def update(ctx, filename, new_file_path, secret_key):
         return
 
     with open(new_file_path, 'rb') as f:
-        new_file_data = f.read()
+        original_data = f.read()
 
-    new_file_size = os.path.getsize(new_file_path)
-    new_checksum = hashlib.sha256(new_file_data).hexdigest()
+    file_data_to_upload = None
+    if encrypt:
+        log.info(f"Encrypting new version of '{filename}'...")
+        encryption_key = encryption.derive_key(secret_key)
+        file_data_to_upload = encryption.encrypt(original_data, encryption_key)
+    else:
+        file_data_to_upload = original_data
+
+    new_size = len(file_data_to_upload)
+    new_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
 
     storage = LocalStorage()
-    storage.save(filename, new_file_data)
+    storage.save(filename, file_data_to_upload)
     log.debug(f"Replaced file '{filename}' in storage with content from '{new_file_path}'.")
 
     conn.execute(
-        'UPDATE files SET size = ?, checksum = ?, upload_date = CURRENT_TIMESTAMP WHERE filename = ?',
-        (new_file_size, new_checksum, filename)
+        'UPDATE files SET size = ?, checksum = ?, upload_date = CURRENT_TIMESTAMP, is_encrypted = ? WHERE filename = ?',
+        (new_size, new_checksum, encrypt, filename)
     )
     conn.commit()
     conn.close()
     log.debug(f"Updated metadata for '{filename}' in database.")
 
     log.info(f"File '{filename}' updated successfully with '{os.path.basename(new_file_path)}'.")
-    click.echo(f"  New Size: {new_file_size} bytes")
+    click.echo(f"  New Size: {new_size} bytes (Encrypted: {encrypt})")
     click.echo(f"  New SHA-256 Checksum: {new_checksum}")
 
 

@@ -10,34 +10,13 @@ from fileservice.local_storage import LocalStorage
 
 class TestFileServiceCLI(unittest.TestCase):
 
-    def run_cli_command(self, command):
-        """Helper function to run CLI commands."""
-        # We need to capture stderr as well since the logger writes to it
-        return subprocess.run(
-            ['python3', '-m', 'fileservice.cli'] + command,
-            capture_output=True,
-            text=True
-        )
-
-    def setUp(self):
-        """Set up the test environment."""
-        # Configure a test key and log level
-        self.secret_key = "test-key"
-        self.run_cli_command(['configure', '--key', self.secret_key, '--log-level', 'DEBUG'])
-
-        # Create a test file
-        self.test_file_path = 'test_upload.txt'
-        self.test_file_content = "This is a test for uploading."
-        with open(self.test_file_path, 'w') as f:
-            f.write(self.test_file_content)
-
-    def tearDown(self):
-        """Clean up after tests."""
+    def _clean_environment(self):
+        """Wipes the test environment to ensure a clean slate."""
         # Test files created during tests
         test_files = [
-            self.test_file_path, 'test_update.txt',
+            'test_upload.txt', 'test_update.txt',
             'downloaded_test.txt', 'downloaded_updated.txt',
-            'resumable_test.txt'
+            'resumable_test.txt', 'secret_file.txt', 'decrypted_secret.txt'
         ]
         for f in test_files:
             if os.path.exists(f):
@@ -51,6 +30,34 @@ class TestFileServiceCLI(unittest.TestCase):
         uploads_dir = 'uploads'
         if os.path.exists(uploads_dir):
             shutil.rmtree(uploads_dir)
+
+    def run_cli_command(self, command):
+        """Helper function to run CLI commands."""
+        # We need to capture stderr as well since the logger writes to it
+        return subprocess.run(
+            ['python3', '-m', 'fileservice.cli'] + command,
+            capture_output=True,
+            text=True
+        )
+
+    def setUp(self):
+        """Set up the test environment."""
+        # Clean up before every test to ensure isolation
+        self._clean_environment()
+
+        # Configure a test key and log level
+        self.secret_key = "test-key"
+        self.run_cli_command(['configure', '--key', self.secret_key, '--log-level', 'DEBUG'])
+
+        # Create a test file
+        self.test_file_path = 'test_upload.txt'
+        self.test_file_content = "This is a test for uploading."
+        with open(self.test_file_path, 'w') as f:
+            f.write(self.test_file_content)
+
+    def tearDown(self):
+        """Clean up after all tests are done."""
+        self._clean_environment()
 
     def test_upload_and_list(self):
         """Test uploading a file and then listing it."""
@@ -177,6 +184,36 @@ class TestFileServiceCLI(unittest.TestCase):
         in_progress = conn.execute('SELECT * FROM uploads_in_progress WHERE filename = ?', (os.path.basename(resumable_file_path),)).fetchone()
         self.assertIsNone(in_progress)
         conn.close()
+
+    def test_encryption_workflow(self):
+        """Test the full end-to-end encryption and decryption workflow."""
+        secret_file_path = 'secret_file.txt'
+        secret_content = "This is a top secret message."
+        with open(secret_file_path, 'w') as f:
+            f.write(secret_content)
+
+        # 1. Upload with encryption
+        result = self.run_cli_command(['upload', secret_file_path, '--secret-key', self.secret_key, '--encrypt'])
+        self.assertIn("Upload complete", result.stdout)
+
+        # 2. List and check for lock icon
+        result = self.run_cli_command(['list'])
+        self.assertIn("🔒 secret_file.txt", result.stdout)
+
+        # 3. Attempt to download without key (should fail)
+        result = self.run_cli_command(['download', 'secret_file.txt'])
+        self.assertIn("This file is encrypted. Please provide the --secret-key", result.stderr)
+
+        # 4. Download with correct key
+        decrypted_path = 'decrypted_secret.txt'
+        result = self.run_cli_command(['download', 'secret_file.txt', '--secret-key', self.secret_key, '--output', decrypted_path])
+        self.assertIn("Decryption successful", result.stderr)
+
+        # 5. Verify content
+        self.assertTrue(os.path.exists(decrypted_path))
+        with open(decrypted_path, 'r') as f:
+            decrypted_content = f.read()
+        self.assertEqual(decrypted_content, secret_content)
 
 if __name__ == '__main__':
     unittest.main()
