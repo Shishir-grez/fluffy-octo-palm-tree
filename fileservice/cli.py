@@ -73,8 +73,9 @@ def is_owner(secret_key):
 @click.option('--secret-key', help='The secret key for owner operations.')
 @click.option('--chunk-size', default=1024 * 1024, help='Chunk size in bytes for uploading large files (default: 1MB).')
 @click.option('--encrypt', is_flag=True, default=False, help='Encrypt the file before uploading.')
+@click.option('--tags', help='A comma-separated list of tags to add to the file.')
 @click.pass_context
-def upload(ctx, filepath, secret_key, chunk_size, encrypt):
+def upload(ctx, filepath, secret_key, chunk_size, encrypt, tags):
     """
     Uploads a file with support for resumable, chunked transfers.
     """
@@ -176,6 +177,17 @@ def upload(ctx, filepath, secret_key, chunk_size, encrypt):
             'INSERT INTO files (filename, size, checksum, is_encrypted) VALUES (?, ?, ?, ?)',
             (filename, total_size, final_checksum, encrypt)
         )
+        file_id = cursor.lastrowid
+
+        # Handle tags
+        if tags:
+            tag_list = [tag.strip() for tag in tags.split(',') if tag.strip()]
+            if tag_list:
+                log.info(f"Adding tags: {tag_list}")
+                for tag_name in tag_list:
+                    cursor.execute('INSERT OR IGNORE INTO tags (name) VALUES (?)', (tag_name,))
+                    tag_id = cursor.execute('SELECT id FROM tags WHERE name = ?', (tag_name,)).fetchone()['id']
+                    cursor.execute('INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)', (file_id, tag_id))
 
         cursor.execute('DELETE FROM uploaded_chunks WHERE upload_id = ?', (upload_id,))
         cursor.execute('DELETE FROM uploads_in_progress WHERE id = ?', (upload_id,))
@@ -360,6 +372,148 @@ def update(ctx, filename, new_file_path, secret_key, encrypt):
     log.info(f"File '{filename}' updated successfully with '{os.path.basename(new_file_path)}'.")
     click.echo(f"  New Size: {new_size} bytes (Encrypted: {encrypt})")
     click.echo(f"  New SHA-256 Checksum: {new_checksum}")
+
+
+@cli.group()
+@click.pass_context
+def tag(ctx):
+    """Add or remove tags from an existing file."""
+    pass
+
+def _manage_tags(log, filename, secret_key, tags_str, action):
+    """Helper function to add or remove tags."""
+    if not is_owner(secret_key):
+        log.error("Invalid or missing secret key. You do not have permission to manage tags.")
+        return
+
+    conn = database.get_db_connection()
+    cursor = conn.cursor()
+
+    file_record = cursor.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
+    if not file_record:
+        log.error(f"File '{filename}' not found.")
+        conn.close()
+        return
+
+    file_id = file_record['id']
+    tag_list = [tag.strip() for tag in tags_str.split(',') if tag.strip()]
+
+    if not tag_list:
+        log.warning("No tags provided.")
+        conn.close()
+        return
+
+    if action == 'add':
+        log.info(f"Adding tags {tag_list} to '{filename}'.")
+        for tag_name in tag_list:
+            cursor.execute('INSERT OR IGNORE INTO tags (name) VALUES (?)', (tag_name,))
+            tag_id = cursor.execute('SELECT id FROM tags WHERE name = ?', (tag_name,)).fetchone()['id']
+            cursor.execute('INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)', (file_id, tag_id))
+        log.info("Tags added successfully.")
+
+    elif action == 'remove':
+        log.info(f"Removing tags {tag_list} from '{filename}'.")
+        for tag_name in tag_list:
+            tag_record = cursor.execute('SELECT id FROM tags WHERE name = ?', (tag_name,)).fetchone()
+            if tag_record:
+                tag_id = tag_record['id']
+                cursor.execute('DELETE FROM file_tags WHERE file_id = ? AND tag_id = ?', (file_id, tag_id))
+        log.info("Tags removed successfully.")
+
+    conn.commit()
+    conn.close()
+
+@tag.command(name='add')
+@click.argument('filename')
+@click.option('--tags', required=True, help='A comma-separated list of tags to add.')
+@click.option('--secret-key', required=True, help='The secret key for owner operations.')
+@click.pass_context
+def add_tags(ctx, filename, tags, secret_key):
+    """Add tags to a file."""
+    _manage_tags(ctx.obj['logger'], filename, secret_key, tags, 'add')
+
+@tag.command(name='remove')
+@click.argument('filename')
+@click.option('--tags', required=True, help='A comma-separated list of tags to remove.')
+@click.option('--secret-key', required=True, help='The secret key for owner operations.')
+@click.pass_context
+def remove_tags(ctx, filename, tags, secret_key):
+    """Remove tags from a file."""
+    _manage_tags(ctx.obj['logger'], filename, secret_key, tags, 'remove')
+
+@cli.command()
+@click.option('--tag', 'tags', multiple=True, help='Tag to search for. Can be specified multiple times.')
+@click.pass_context
+def search(ctx, tags):
+    """Searches for files by tags (strict AND search)."""
+    log = ctx.obj['logger']
+    if not tags:
+        log.warning("No tags provided for search.")
+        return
+
+    log.info(f"Searching for files with all of the following tags: {tags}")
+    conn = database.get_db_connection()
+
+    # This query finds files that are associated with ALL of the provided tags.
+    query = """
+        SELECT f.filename, f.size, f.checksum, f.upload_date, f.is_encrypted
+        FROM files f
+        JOIN file_tags ft ON f.id = ft.file_id
+        JOIN tags t ON ft.tag_id = t.id
+        WHERE t.name IN ({})
+        GROUP BY f.id
+        HAVING COUNT(DISTINCT t.id) = ?
+    """.format(','.join('?' for _ in tags))
+
+    params = list(tags) + [len(tags)]
+
+    results = conn.execute(query, params).fetchall()
+    conn.close()
+
+    if not results:
+        click.echo("No files found matching all specified tags.")
+        return
+
+    log.info(f"Found {len(results)} matching file(s).")
+    click.echo(f"{'Filename':<30} {'Size (bytes)':<15} {'SHA-256 Checksum':<70} {'Upload Date'}")
+    click.echo("-" * 130)
+    for file in results:
+        display_name = f"🔒 {file['filename']}" if file['is_encrypted'] else file['filename']
+        click.echo(f"{display_name:<30} {file['size']:<15} {file['checksum']:<70} {file['upload_date']}")
+
+@cli.command()
+@click.argument('filename')
+@click.pass_context
+def info(ctx, filename):
+    """Displays detailed information about a single file."""
+    log = ctx.obj['logger']
+    conn = database.get_db_connection()
+
+    file_record = conn.execute('SELECT * FROM files WHERE filename = ?', (filename,)).fetchone()
+
+    if not file_record:
+        log.error(f"File '{filename}' not found.")
+        conn.close()
+        return
+
+    tags_query = """
+        SELECT t.name
+        FROM tags t
+        JOIN file_tags ft ON t.id = ft.tag_id
+        WHERE ft.file_id = ?
+        ORDER BY t.name
+    """
+    tags = conn.execute(tags_query, (file_record['id'],)).fetchall()
+    conn.close()
+
+    click.echo(f"--- Information for {filename} ---")
+    click.echo(f"  Size: {file_record['size']} bytes")
+    click.echo(f"  SHA-256 Checksum: {file_record['checksum']}")
+    click.echo(f"  Upload Date: {file_record['upload_date']}")
+    click.echo(f"  Encrypted: {'Yes' if file_record['is_encrypted'] else 'No'}")
+
+    tag_names = [tag['name'] for tag in tags] if tags else ["None"]
+    click.echo(f"  Tags: {', '.join(tag_names)}")
 
 
 if __name__ == '__main__':

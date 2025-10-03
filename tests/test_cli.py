@@ -14,7 +14,7 @@ class TestFileServiceCLI(unittest.TestCase):
         """Wipes the test environment to ensure a clean slate."""
         # Test files created during tests
         test_files = [
-            'test_upload.txt', 'test_update.txt',
+            'test_upload.txt', 'test_update.txt', 'tagging_test_file.txt',
             'downloaded_test.txt', 'downloaded_updated.txt',
             'resumable_test.txt', 'secret_file.txt', 'decrypted_secret.txt'
         ]
@@ -214,6 +214,37 @@ class TestFileServiceCLI(unittest.TestCase):
         with open(decrypted_path, 'r') as f:
             decrypted_content = f.read()
         self.assertEqual(decrypted_content, secret_content)
+
+    def test_tagging_workflow(self):
+        """Test the full workflow for tagging and searching files."""
+        tag_file = 'tagging_test_file.txt'
+        with open(tag_file, 'w') as f:
+            f.write("This file is for testing tags.")
+
+        # 1. Upload with initial tags
+        self.run_cli_command(['upload', tag_file, '--secret-key', self.secret_key, '--tags', 'work,draft'])
+
+        # 2. Verify with info command
+        result = self.run_cli_command(['info', tag_file])
+        self.assertIn("Tags: draft, work", result.stdout)
+
+        # 3. Add a new tag
+        self.run_cli_command(['tag', 'add', tag_file, '--tags', 'urgent', '--secret-key', self.secret_key])
+        result = self.run_cli_command(['info', tag_file])
+        self.assertIn("Tags: draft, urgent, work", result.stdout)
+
+        # 4. Search for the file with multiple tags
+        result = self.run_cli_command(['search', '--tag', 'work', '--tag', 'urgent'])
+        self.assertIn(tag_file, result.stdout)
+
+        # 5. Remove a tag
+        self.run_cli_command(['tag', 'remove', tag_file, '--tags', 'draft', '--secret-key', self.secret_key])
+        result = self.run_cli_command(['info', tag_file])
+        self.assertIn("Tags: urgent, work", result.stdout)
+
+        # 6. Search for the file with the removed tag (should fail)
+        result = self.run_cli_command(['search', '--tag', 'work', '--tag', 'draft'])
+        self.assertIn("No files found", result.stdout)
 
 if __name__ == '__main__':
     unittest.main()

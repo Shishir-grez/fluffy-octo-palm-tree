@@ -54,7 +54,26 @@ def init_db():
             upload_id INTEGER NOT NULL,
             chunk_number INTEGER NOT NULL,
             checksum TEXT NOT NULL,
-            FOREIGN KEY (upload_id) REFERENCES uploads_in_progress (id)
+            FOREIGN KEY (upload_id) REFERENCES uploads_in_progress (id) ON DELETE CASCADE
+        )
+    ''')
+
+    # Create 'tags' table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+        )
+    ''')
+
+    # Create 'file_tags' join table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS file_tags (
+            file_id INTEGER NOT NULL,
+            tag_id INTEGER NOT NULL,
+            FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE,
+            FOREIGN KEY (tag_id) REFERENCES tags (id) ON DELETE CASCADE,
+            PRIMARY KEY (file_id, tag_id)
         )
     ''')
 
