@@ -1,6 +1,7 @@
 import os
 import shutil
 import logging
+import uuid
 from .storage import Storage
 
 UPLOADS_DIR = "uploads"
@@ -28,11 +29,15 @@ class LocalStorage(Storage):
             f.write(data)
         return chunk_path
 
-    def assemble_chunks(self, upload_id, num_chunks, final_filename):
-        """Assembles all chunks into a final file."""
+    def assemble_chunks(self, upload_id, num_chunks):
+        """Assembles all chunks into a final file with a unique storage path."""
         chunk_dir = self.get_chunk_dir(upload_id)
-        final_filepath = os.path.join(UPLOADS_DIR, final_filename)
-        log.debug(f"Assembling chunks for upload {upload_id}. Chunk dir: '{os.path.abspath(chunk_dir)}', Final file: '{os.path.abspath(final_filepath)}'")
+
+        # Generate a unique path for the final file to avoid collisions
+        storage_filename = str(uuid.uuid4())
+        final_filepath = os.path.join(UPLOADS_DIR, storage_filename)
+
+        log.debug(f"Assembling chunks for upload {upload_id}. Chunk dir: '{os.path.abspath(chunk_dir)}', Final storage file: '{os.path.abspath(final_filepath)}'")
 
         with open(final_filepath, 'wb') as final_file:
             for i in range(num_chunks):
@@ -49,7 +54,8 @@ class LocalStorage(Storage):
         log.debug(f"Cleaning up temporary chunk directory: '{os.path.abspath(chunk_dir)}'")
         shutil.rmtree(chunk_dir)
         log.debug(f"Successfully removed '{os.path.abspath(chunk_dir)}'.")
-        return final_filepath
+
+        return storage_filename # Return the unique name, not the full path
 
     def cleanup_incomplete_upload(self, upload_id):
         """Removes the temporary directory for an incomplete upload."""
@@ -58,24 +64,25 @@ class LocalStorage(Storage):
         if os.path.exists(chunk_dir):
             shutil.rmtree(chunk_dir)
 
-    def save(self, filename, data):
-        """Saves data to a file in the uploads directory."""
-        filepath = os.path.join(UPLOADS_DIR, filename)
+    def save(self, data):
+        """Saves data to a file with a unique name in the uploads directory."""
+        storage_filename = str(uuid.uuid4())
+        filepath = os.path.join(UPLOADS_DIR, storage_filename)
         with open(filepath, 'wb') as f:
             f.write(data)
-        return filepath
+        return storage_filename
 
-    def load(self, filename):
-        """Loads data from a file in the uploads directory."""
-        filepath = os.path.join(UPLOADS_DIR, filename)
+    def load(self, storage_path: str):
+        """Loads data from a file in the uploads directory given its unique storage path."""
+        filepath = os.path.join(UPLOADS_DIR, storage_path)
         if not os.path.exists(filepath):
             return None
         with open(filepath, 'rb') as f:
             return f.read()
 
-    def delete(self, filename):
-        """Deletes a file from the uploads directory."""
-        filepath = os.path.join(UPLOADS_DIR, filename)
+    def delete(self, storage_path: str):
+        """Deletes a file from the uploads directory given its unique storage path."""
+        filepath = os.path.join(UPLOADS_DIR, storage_path)
         if os.path.exists(filepath):
             os.remove(filepath)
             return True

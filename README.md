@@ -8,6 +8,7 @@ This is a command-line interface (CLI) for a simple file uploading and sharing s
 - **Public Downloads**: Anyone can list and download files.
 - **File Integrity**: All files are stored with a SHA-256 checksum to ensure integrity upon download.
 - **Extendable Storage**: The service is built with a storage abstraction, making it easy to add cloud storage backends like AWS S3 in the future.
+- **File Versioning**: Instead of overwriting files, the `update` command creates a new version, allowing you to access a file's full history.
 - **End-to-End Encryption**: Optional client-side encryption using AES-GCM ensures that files can be stored securely.
 - **Resumable Uploads**: Large files are uploaded in chunks. If an upload is interrupted, it can be automatically resumed.
 - **File Tagging and Searching**: Add tags to files on upload or afterwards, and search for files based on a combination of tags.
@@ -60,7 +61,8 @@ These commands require the `--secret-key` option.
   python3 -m fileservice.cli upload <path/to/your/file.txt> --secret-key "your-key" --encrypt --tags "work,draft" --limit "500KB/s"
   ```
 
-- **Update a file (with optional encryption):**
+- **Update a file (creates a new version):**
+  This command creates a new version of an existing file, preserving the old version.
   ```bash
   python3 -m fileservice.cli update <filename-on-service> <path/to/new/file.txt> --secret-key "your-key" --encrypt
   ```
@@ -89,14 +91,14 @@ These commands can be run by any user.
   python3 -m fileservice.cli list
   ```
 
-- **Download a file:**
-  If a file is encrypted (indicated by a 🔒 icon in the `list` command), you must provide the `--secret-key` to decrypt and download it. You can also set a speed limit for the transfer.
+- **Download a file (specific version or latest):**
+  If a file is encrypted (indicated by a 🔒 icon), you must provide the `--secret-key` to decrypt it. You can also specify a version number to download; otherwise, the latest version is downloaded by default.
   ```bash
-  # For public files
-  python3 -m fileservice.cli download <public-file.txt> --output path/to/save/file --limit "2MB/s"
+  # Download the latest version of a file
+  python3 -m fileservice.cli download <filename> --output path/to/save/file
 
-  # For encrypted files
-  python3 -m fileservice.cli download <encrypted-file.txt> --secret-key "your-key" --output path/to/save/file --limit "2MB/s"
+  # Download a specific version of a file
+  python3 -m fileservice.cli download <filename> --version 2 --output path/to/save/file
   ```
 
 - **Search for files by tags:**
@@ -106,9 +108,15 @@ These commands can be run by any user.
   ```
 
 - **Get detailed file information:**
-  View all metadata for a single file, including its full list of tags.
+  View all metadata for the latest version of a single file, including its full list of tags and the total number of versions.
   ```bash
   python3 -m fileservice.cli info <filename-on-service>
+  ```
+
+- **List all versions of a file:**
+  See the full history of a file, including version number, size, checksum, and creation date for each version.
+  ```bash
+  python3 -m fileservice.cli versions <filename-on-service>
   ```
 
 ## Development

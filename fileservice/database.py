@@ -6,39 +6,57 @@ DB_FILE_NAME = "files.db"
 DB_PATH = os.path.join(config.CONFIG_DIR, DB_FILE_NAME)
 
 def get_db_connection():
-    """Establishes a connection to the SQLite database."""
+    """Establishes a connection to the SQLite database and enables foreign keys."""
     # Ensure the directory exists before connecting
     os.makedirs(config.CONFIG_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.row_factory = sqlite3.Row
     return conn
 
 def init_db():
-    """Initializes the database schema, creating tables if they don't exist."""
+    """
+    Initializes the database schema. This is a destructive operation
+    and will reset the database if tables already exist.
+    """
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # Create 'files' table for completed uploads
+    # Drop tables in reverse order of dependency to avoid foreign key constraint errors
+    cursor.execute('DROP TABLE IF EXISTS file_tags')
+    cursor.execute('DROP TABLE IF EXISTS tags')
+    cursor.execute('DROP TABLE IF EXISTS uploaded_chunks')
+    cursor.execute('DROP TABLE IF EXISTS uploads_in_progress')
+    cursor.execute('DROP TABLE IF EXISTS file_versions')
+    cursor.execute('DROP TABLE IF EXISTS files')
+
+    # Create 'files' table to act as a header for a file's identity
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS files (
+        CREATE TABLE files (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename TEXT NOT NULL UNIQUE,
-            size INTEGER NOT NULL,
-            checksum TEXT NOT NULL,
-            upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            filename TEXT NOT NULL UNIQUE
         )
     ''')
 
-    # Add 'is_encrypted' column to the 'files' table if it doesn't already exist.
-    try:
-        cursor.execute('ALTER TABLE files ADD COLUMN is_encrypted BOOLEAN NOT NULL DEFAULT 0')
-    except sqlite3.OperationalError:
-        # This error occurs if the column already exists, which is fine.
-        pass
-
-    # Create 'uploads_in_progress' table for partial uploads
+    # Create 'file_versions' table to store metadata for each version
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS uploads_in_progress (
+        CREATE TABLE file_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_id INTEGER NOT NULL,
+            version_number INTEGER NOT NULL,
+            storage_path TEXT NOT NULL UNIQUE,
+            size INTEGER NOT NULL,
+            checksum TEXT NOT NULL,
+            is_encrypted BOOLEAN NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE,
+            UNIQUE (file_id, version_number)
+        )
+    ''')
+
+    # Create 'uploads_in_progress' table (no changes needed)
+    cursor.execute('''
+        CREATE TABLE uploads_in_progress (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             filename TEXT NOT NULL,
             total_size INTEGER NOT NULL,
@@ -47,9 +65,9 @@ def init_db():
         )
     ''')
 
-    # Create 'uploaded_chunks' table to track individual chunks
+    # Create 'uploaded_chunks' table (no changes needed)
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS uploaded_chunks (
+        CREATE TABLE uploaded_chunks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             upload_id INTEGER NOT NULL,
             chunk_number INTEGER NOT NULL,
@@ -58,17 +76,17 @@ def init_db():
         )
     ''')
 
-    # Create 'tags' table
+    # Create 'tags' table (no changes needed)
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS tags (
+        CREATE TABLE tags (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE
         )
     ''')
 
-    # Create 'file_tags' join table
+    # Create 'file_tags' join table (no changes needed)
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS file_tags (
+        CREATE TABLE file_tags (
             file_id INTEGER NOT NULL,
             tag_id INTEGER NOT NULL,
             FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE,
