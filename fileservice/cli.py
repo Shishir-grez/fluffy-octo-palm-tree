@@ -81,71 +81,50 @@ def is_owner(secret_key):
     hashed_key = config.hash_key(secret_key)
     return hashed_key == cfg['owner']['secret_key_hash']
 
-def _handle_file_processing_and_upload(log, storage, conn, filepath, secret_key, limit_str, encrypt):
-    """Helper function to process and upload file data, returning data and checksum."""
+def _process_file_data(log, filepath, secret_key, limit_str, encrypt):
+    """Helper function to read, throttle, and encrypt file data."""
     try:
         limit_bps = throttler.parse_speed_limit(limit_str)
     except ValueError as e:
         log.error(e)
-        return None, None, None
+        return None
 
     with open(filepath, 'rb') as f:
         throttled_stream = throttler.ThrottledReader(f, limit_bps)
         if limit_bps > 0:
             log.info(f"Reading file with a speed limit of {limit_str}...")
-        else:
-            log.info("Reading file...")
         original_data = throttled_stream.read()
-        log.info("Finished reading file.")
 
-    file_data_to_upload = None
     if encrypt:
         log.info(f"Encrypting file '{os.path.basename(filepath)}'...")
         encryption_key = encryption.derive_key(secret_key)
-        file_data_to_upload = encryption.encrypt(original_data, encryption_key)
-        log.info("Encryption complete.")
-    else:
-        file_data_to_upload = original_data
+        return encryption.encrypt(original_data, encryption_key)
+    return original_data
 
-    storage_path = storage.save(file_data_to_upload)
-    final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
-
-    return storage_path, final_checksum, len(file_data_to_upload)
-
-@cli.command()
-@click.argument('filepath', type=click.Path(exists=True))
-@click.option('--secret-key', required=True, help='The secret key for owner operations.')
-@click.option('--encrypt', is_flag=True, default=False, help='Encrypt the file before uploading.')
-@click.option('--tags', help='A comma-separated list of tags to add to the file.')
-@click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
-@click.pass_context
-def upload(ctx, filepath, secret_key, encrypt, tags, limit):
-    """Upload a new file (version 1)."""
+def _perform_upload(ctx, local_path, remote_filename, secret_key, encrypt, tags, limit):
+    """Helper function to perform the upload of a single file."""
     log = ctx.obj['logger']
-    if not is_owner(secret_key):
-        log.error("Invalid or missing secret key. You do not have permission to upload.")
-        return
-
-    filename = os.path.basename(filepath)
     storage = LocalStorage()
     conn = database.get_db_connection()
     cursor = conn.cursor()
 
-    existing_file = cursor.execute('SELECT * FROM files WHERE filename = ?', (filename,)).fetchone()
-    if existing_file:
-        log.warning(f"File '{filename}' already exists. Use 'update' to create a new version.")
-        conn.close()
-        return
-
-    cfg = config.get_config()
-    limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
-
     try:
-        storage_path, final_checksum, total_size = _handle_file_processing_and_upload(log, storage, conn, filepath, secret_key, limit_str, encrypt)
-        if not storage_path:
-            raise Exception("File processing and upload failed.")
+        existing_file = cursor.execute('SELECT * FROM files WHERE filename = ?', (remote_filename,)).fetchone()
+        if existing_file:
+            log.warning(f"File '{remote_filename}' already exists. Use 'update' to create a new version.")
+            return
 
-        cursor.execute('INSERT INTO files (filename) VALUES (?)', (filename,))
+        cfg = config.get_config()
+        limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
+
+        file_data_to_upload = _process_file_data(log, local_path, secret_key, limit_str, encrypt)
+        if file_data_to_upload is None: return
+
+        storage_path = storage.save(file_data_to_upload)
+        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
+        total_size = len(file_data_to_upload)
+
+        cursor.execute('INSERT INTO files (filename) VALUES (?)', (remote_filename,))
         file_id = cursor.lastrowid
 
         cursor.execute(
@@ -156,23 +135,56 @@ def upload(ctx, filepath, secret_key, encrypt, tags, limit):
         if tags:
             tag_list = [tag.strip() for tag in tags.split(',') if tag.strip()]
             if tag_list:
-                log.info(f"Adding tags: {tag_list}")
                 for tag_name in tag_list:
                     cursor.execute('INSERT OR IGNORE INTO tags (name) VALUES (?)', (tag_name,))
                     tag_id = cursor.execute('SELECT id FROM tags WHERE name = ?', (tag_name,)).fetchone()['id']
                     cursor.execute('INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)', (file_id, tag_id))
 
         conn.commit()
-        log.info(f"File '{filename}' (Version 1) uploaded successfully.")
-        click.echo(f"Upload complete for {filename} (Version 1).")
-        click.echo(f"  Final Size: {total_size} bytes (Encrypted: {encrypt})")
-        click.echo(f"  Final SHA-256 Checksum: {final_checksum}")
+        log.info(f"File '{remote_filename}' (Version 1) uploaded successfully.")
+        click.echo(f"Upload complete for {remote_filename} (Version 1).")
 
     except Exception as e:
-        log.error(f"An error occurred during upload: {e}")
+        log.error(f"An error occurred during upload of '{local_path}': {e}")
         conn.rollback()
     finally:
         conn.close()
+
+@cli.command()
+@click.argument('path', type=click.Path(exists=True))
+@click.option('--secret-key', required=True, help='The secret key for owner operations.')
+@click.option('--encrypt', is_flag=True, default=False, help='Encrypt the file before uploading.')
+@click.option('--tags', help='A comma-separated list of tags to add to the file.')
+@click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
+@click.pass_context
+def upload(ctx, path, secret_key, encrypt, tags, limit):
+    """Uploads a file or an entire directory recursively."""
+    log = ctx.obj['logger']
+    if not is_owner(secret_key):
+        log.error("Invalid or missing secret key. You do not have permission to upload.")
+        return
+
+    if os.path.isdir(path):
+        log.info(f"Starting directory upload for '{path}'...")
+        files_to_upload = []
+        for root, _, files in os.walk(path):
+            for name in files:
+                files_to_upload.append(os.path.join(root, name))
+
+        if not files_to_upload:
+            log.warning(f"Directory '{path}' is empty. Nothing to upload.")
+            return
+
+        with tqdm(total=len(files_to_upload), unit='file', desc="Uploading Directory") as pbar:
+            for local_filepath in files_to_upload:
+                remote_path = os.path.normpath(local_filepath).replace(os.sep, '/')
+                pbar.set_description(f"Uploading {os.path.basename(remote_path)}")
+                _perform_upload(ctx, local_filepath, remote_path, secret_key, encrypt, tags, limit)
+                pbar.update(1)
+        log.info(f"Directory upload complete for '{path}'.")
+    else:
+        remote_filename = os.path.basename(path)
+        _perform_upload(ctx, path, remote_filename, secret_key, encrypt, tags, limit)
 
 @cli.command()
 @click.argument('filename')
@@ -192,6 +204,13 @@ def update(ctx, filename, new_filepath, secret_key, encrypt, limit):
     conn = database.get_db_connection()
     cursor = conn.cursor()
 
+    dir_check_query = "SELECT 1 FROM files WHERE filename LIKE ? LIMIT 1"
+    is_dir = conn.execute(dir_check_query, (f"{filename}/%",)).fetchone()
+    if is_dir:
+        log.error(f"The path '{filename}' corresponds to a directory. The 'update' command can only be used on individual files.")
+        conn.close()
+        return
+
     file_record = cursor.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
     if not file_record:
         log.error(f"File '{filename}' not found. Use 'upload' to create it first.")
@@ -206,9 +225,12 @@ def update(ctx, filename, new_filepath, secret_key, encrypt, limit):
     limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
 
     try:
-        storage_path, final_checksum, total_size = _handle_file_processing_and_upload(log, storage, conn, new_filepath, secret_key, limit_str, encrypt)
-        if not storage_path:
-            raise Exception("File processing and upload failed.")
+        file_data_to_upload = _process_file_data(log, new_filepath, secret_key, limit_str, encrypt)
+        if file_data_to_upload is None: raise Exception("File processing failed.")
+
+        storage_path = storage.save(file_data_to_upload)
+        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
+        total_size = len(file_data_to_upload)
 
         cursor.execute(
             'INSERT INTO file_versions (file_id, version_number, storage_path, size, checksum, is_encrypted) VALUES (?, ?, ?, ?, ?, ?)',
@@ -217,8 +239,6 @@ def update(ctx, filename, new_filepath, secret_key, encrypt, limit):
         conn.commit()
         log.info(f"Successfully uploaded version {new_version_number} of '{filename}'.")
         click.echo(f"Upload complete for {filename} (Version {new_version_number}).")
-        click.echo(f"  Final Size: {total_size} bytes (Encrypted: {encrypt})")
-        click.echo(f"  Final SHA-256 Checksum: {final_checksum}")
 
     except Exception as e:
         log.error(f"An error occurred during update: {e}")
@@ -227,11 +247,12 @@ def update(ctx, filename, new_filepath, secret_key, encrypt, limit):
         conn.close()
 
 @cli.command()
-@click.argument('filename')
+@click.argument('remote_path')
 @click.option('--secret-key', required=True, help='The secret key for owner operations.')
+@click.confirmation_option(prompt='Are you sure you want to delete the file(s)?')
 @click.pass_context
-def delete(ctx, filename, secret_key):
-    """Deletes a file and all its versions."""
+def delete(ctx, remote_path, secret_key):
+    """Deletes a file or an entire directory and all its versions."""
     log = ctx.obj['logger']
     if not is_owner(secret_key):
         log.error("Invalid or missing secret key. You do not have permission to delete.")
@@ -241,26 +262,37 @@ def delete(ctx, filename, secret_key):
     cursor = conn.cursor()
     storage = LocalStorage()
 
-    file_record = cursor.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
-    if not file_record:
-        log.error(f"File '{filename}' not found.")
+    search_path = remote_path.rstrip('/')
+    dir_search_pattern = f"{search_path}/%"
+
+    files_to_delete = conn.execute("SELECT id, filename FROM files WHERE filename = ? OR filename LIKE ?", (search_path, dir_search_pattern)).fetchall()
+
+    if not files_to_delete:
+        log.error(f"No file or directory found at path '{remote_path}'.")
         conn.close()
         return
-    file_id = file_record['id']
+
+    log.warning(f"You are about to delete {len(files_to_delete)} file(s) and all their versions from '{remote_path}'.")
 
     try:
-        versions_to_delete = cursor.execute('SELECT storage_path FROM file_versions WHERE file_id = ?', (file_id,)).fetchall()
-        for version in versions_to_delete:
-            storage_path = version['storage_path']
-            if storage.delete(storage_path):
-                log.debug(f"Deleted file from storage at '{storage_path}'.")
-            else:
-                log.warning(f"Could not find file in storage at '{storage_path}', but removing DB record anyway.")
+        for file_record in files_to_delete:
+            file_id = file_record['id']
+            filename = file_record['filename']
 
-        cursor.execute('DELETE FROM files WHERE id = ?', (file_id,))
+            versions_to_delete = cursor.execute('SELECT storage_path FROM file_versions WHERE file_id = ?', (file_id,)).fetchall()
+            for version in versions_to_delete:
+                storage_path = version['storage_path']
+                if storage.delete(storage_path):
+                    log.debug(f"Deleted file from storage at '{storage_path}'.")
+                else:
+                    log.warning(f"Could not find file in storage at '{storage_path}', but removing DB record anyway.")
+
+            cursor.execute('DELETE FROM files WHERE id = ?', (file_id,))
+            log.info(f"Successfully deleted all database records for '{filename}'.")
+
         conn.commit()
-        log.info(f"Successfully deleted file '{filename}' and all its versions.")
-        click.echo(f"File '{filename}' and all its versions have been deleted.")
+        log.info(f"Successfully deleted '{remote_path}' and all its contents.")
+        click.echo(f"Successfully deleted '{remote_path}'.")
 
     except Exception as e:
         log.error(f"An error occurred during deletion: {e}")
@@ -268,15 +300,8 @@ def delete(ctx, filename, secret_key):
     finally:
         conn.close()
 
-@cli.command()
-@click.argument('filename')
-@click.option('--output', help="The path to save the downloaded file.")
-@click.option('--secret-key', help='The secret key for decryption if the file is encrypted.')
-@click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
-@click.option('--version', type=int, help='The version number to download. Defaults to the latest version.')
-@click.pass_context
-def download(ctx, filename, output, secret_key, limit, version):
-    """Downloads a specific version of a file, or the latest if not specified."""
+def _perform_download(ctx, filename, output_path, secret_key, limit, version):
+    """Helper function to download a single file."""
     log = ctx.obj['logger']
     conn = database.get_db_connection()
 
@@ -284,52 +309,49 @@ def download(ctx, filename, output, secret_key, limit, version):
     if not file_record:
         log.error(f"File '{filename}' not found.")
         conn.close()
-        return
+        return False
     file_id = file_record['id']
 
-    version_query = None
+    version_record = None
     if version:
-        version_query = conn.execute('SELECT * FROM file_versions WHERE file_id = ? AND version_number = ?', (file_id, version)).fetchone()
-        if not version_query:
+        version_record = conn.execute('SELECT * FROM file_versions WHERE file_id = ? AND version_number = ?', (file_id, version)).fetchone()
+        if not version_record:
             log.error(f"Version {version} for file '{filename}' not found.")
             conn.close()
-            return
-    else: # Get latest version
-        version_query = conn.execute('SELECT * FROM file_versions WHERE file_id = ? ORDER BY version_number DESC LIMIT 1', (file_id,)).fetchone()
-        if not version_query:
+            return False
+    else:
+        version_record = conn.execute('SELECT * FROM file_versions WHERE file_id = ? ORDER BY version_number DESC LIMIT 1', (file_id,)).fetchone()
+        if not version_record:
             log.error(f"No versions found for file '{filename}'.")
             conn.close()
-            return
+            return False
 
     storage = LocalStorage()
-    file_data = storage.load(version_query['storage_path'])
+    file_data = storage.load(version_record['storage_path'])
     if not file_data:
-        log.error(f"Error: File version data for '{filename}' (Version {version_query['version_number']}) is missing from storage.")
+        log.error(f"Error: File version data for '{filename}' (Version {version_record['version_number']}) is missing from storage.")
         conn.close()
-        return
+        return False
 
     downloaded_checksum = hashlib.sha256(file_data).hexdigest()
-    if downloaded_checksum != version_query['checksum']:
-        log.error("Error: Checksum mismatch. The downloaded file may be corrupt.")
+    if downloaded_checksum != version_record['checksum']:
+        log.error(f"Error: Checksum mismatch for '{filename}' (Version {version_record['version_number']}). The downloaded file may be corrupt.")
         conn.close()
-        return
-    log.info("Checksum verified.")
+        return False
 
     decrypted_data = None
-    if version_query['is_encrypted']:
-        log.info(f"File '{filename}' is encrypted. Attempting to decrypt...")
+    if version_record['is_encrypted']:
         if not secret_key:
-            log.error("This file is encrypted. Please provide the --secret-key to decrypt it.")
+            log.error(f"File '{filename}' is encrypted. Please provide the --secret-key to decrypt it.")
             conn.close()
-            return
+            return False
         try:
             encryption_key = encryption.derive_key(secret_key)
             decrypted_data = encryption.decrypt(file_data, encryption_key)
-            log.info("Decryption successful.")
         except ValueError as e:
-            log.error(f"Decryption failed: {e}")
+            log.error(f"Decryption failed for '{filename}': {e}")
             conn.close()
-            return
+            return False
     else:
         decrypted_data = file_data
 
@@ -340,19 +362,16 @@ def download(ctx, filename, output, secret_key, limit, version):
     except ValueError as e:
         log.error(e)
         conn.close()
-        return
+        return False
 
-    save_path = output if output else filename
-    with open(save_path, 'wb') as f:
+    output_dir = os.path.dirname(output_path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+    with open(output_path, 'wb') as f:
         data_stream = io.BytesIO(decrypted_data)
         throttled_stream = throttler.ThrottledReader(data_stream, limit_bps)
-
-        if limit_bps > 0:
-            log.info(f"Downloading file with a speed limit of {limit_str}...")
-        else:
-            log.info("Downloading file...")
-
-        with tqdm(total=len(decrypted_data), unit='B', unit_scale=True, desc=f"Downloading {filename} v{version_query['version_number']}") as pbar:
+        with tqdm(total=len(decrypted_data), unit='B', unit_scale=True, desc=f"Downloading {filename} v{version_record['version_number']}") as pbar:
             while True:
                 chunk = throttled_stream.read(4096)
                 if not chunk:
@@ -360,36 +379,108 @@ def download(ctx, filename, output, secret_key, limit, version):
                 f.write(chunk)
                 pbar.update(len(chunk))
 
-    log.info(f"File '{filename}' (Version {version_query['version_number']}) downloaded successfully to '{save_path}'.")
+    log.info(f"File '{filename}' (Version {version_record['version_number']}) downloaded successfully to '{output_path}'.")
+    conn.close()
+    return True
+
+@cli.command()
+@click.argument('remote_path')
+@click.option('--output', help="The local path to save the downloaded file/directory.")
+@click.option('--secret-key', help='The secret key for decryption if the file is encrypted.')
+@click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
+@click.option('--version', type=int, help='The version number to download. Only applies to single file downloads.')
+@click.pass_context
+def download(ctx, remote_path, output, secret_key, limit, version):
+    """Downloads a file or an entire directory."""
+    log = ctx.obj['logger']
+    conn = database.get_db_connection()
+
+    search_path = remote_path.rstrip('/')
+    dir_search_pattern = f"{search_path}/%"
+
+    files_in_dir = conn.execute("SELECT filename FROM files WHERE filename = ? OR filename LIKE ?", (search_path, dir_search_pattern)).fetchall()
+
+    if not files_in_dir:
+        log.error(f"No file or directory found at path '{remote_path}'.")
+        conn.close()
+        return
+
+    is_directory = len(files_in_dir) > 1 or (len(files_in_dir) == 1 and files_in_dir[0]['filename'] != search_path)
+
+    if is_directory:
+        if version:
+            log.warning("--version flag is ignored when downloading a directory.")
+
+        output_base = output if output else os.path.basename(search_path)
+        log.info(f"Starting directory download for '{search_path}' to local path '{output_base}'...")
+
+        with tqdm(total=len(files_in_dir), unit='file', desc="Downloading Directory") as pbar:
+            for file_record in files_in_dir:
+                filename = file_record['filename']
+                pbar.set_description(f"Downloading {filename}")
+                local_save_path = os.path.join(output_base, filename)
+                _perform_download(ctx, filename, local_save_path, secret_key, limit, None)
+                pbar.update(1)
+        log.info(f"Directory download complete for '{search_path}'.")
+    else:
+        output_path = output if output else os.path.basename(search_path)
+        _perform_download(ctx, search_path, output_path, secret_key, limit, version)
+
     conn.close()
 
 @cli.command(name='list')
+@click.argument('path', default='', required=False)
 @click.pass_context
-def list_files(ctx):
-    """Lists the latest version of all available files."""
+def list_files(ctx, path):
+    """Lists files and directories, similar to 'ls'."""
     log = ctx.obj['logger']
-    log.debug("Fetching file list from database.")
+    log.debug(f"Listing contents of path: '{path}'")
     conn = database.get_db_connection()
 
-    query = """
-        SELECT f.filename, v.size, v.checksum, v.created_at, v.is_encrypted
-        FROM files f
-        JOIN file_versions v ON f.id = v.file_id
-        WHERE v.id = (SELECT id FROM file_versions WHERE file_id = f.id ORDER BY version_number DESC LIMIT 1)
-    """
-    files = conn.execute(query).fetchall()
-    conn.close()
+    if path and not path.endswith('/'):
+        path += '/'
 
-    if not files:
-        click.echo("No files have been uploaded yet.")
+    all_files_in_path_query = "SELECT filename FROM files WHERE filename LIKE ?"
+    params = (f"{path}%",)
+    all_files_in_path = conn.execute(all_files_in_path_query, params).fetchall()
+
+    if not all_files_in_path and path:
+        log.error(f"Directory '{path}' not found or is empty.")
+        conn.close()
         return
 
-    log.info(f"Found {len(files)} file(s).")
-    click.echo(f"{'Filename':<30} {'Size (bytes)':<15} {'Encrypted':<10} {'SHA-256 Checksum':<70} {'Latest Version Date'}")
-    click.echo("-" * 135)
-    for file in files:
-        encrypted_icon = "🔒" if file['is_encrypted'] else ""
-        click.echo(f"{file['filename']:<30} {file['size']:<15} {encrypted_icon:<10} {file['checksum']:<70} {file['created_at']}")
+    direct_children = set()
+    for row in all_files_in_path:
+        relative_path = row['filename'][len(path):]
+        if relative_path:
+            direct_children.add(relative_path.split('/', 1)[0])
+
+    if not direct_children:
+        if path:
+             click.echo(f"Directory '{path}' is empty.")
+        else:
+             click.echo("No files have been uploaded yet.")
+        conn.close()
+        return
+
+    for child in sorted(list(direct_children)):
+        child_full_path = path + child
+        is_dir_query = conn.execute("SELECT 1 FROM files WHERE filename LIKE ? LIMIT 1", (f"{child_full_path}/%",)).fetchone()
+
+        if is_dir_query:
+            click.echo(f"drwxr-xr-x {'':<10} {child}/")
+        else:
+            file_info_query = """
+                SELECT v.size, v.is_encrypted FROM file_versions v
+                JOIN files f ON f.id = v.file_id
+                WHERE f.filename = ? ORDER BY v.version_number DESC LIMIT 1
+            """
+            file_info = conn.execute(file_info_query, (child_full_path,)).fetchone()
+            if file_info:
+                encrypted_icon = "🔒" if file_info['is_encrypted'] else " "
+                click.echo(f"-rw-r--r-- {file_info['size']:>10}B {encrypted_icon} {child}")
+
+    conn.close()
 
 @cli.group()
 @click.pass_context
