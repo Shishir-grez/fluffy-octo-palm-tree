@@ -4,6 +4,8 @@ import os
 import hashlib
 import logging
 import io
+import math
+import tempfile
 from tqdm import tqdm
 from . import config
 from . import database
@@ -11,6 +13,8 @@ from . import logger
 from . import encryption
 from . import throttler
 from .local_storage import LocalStorage
+
+DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024 # 4MB
 
 @click.group()
 @click.pass_context
@@ -101,35 +105,104 @@ def _process_file_data(log, filepath, secret_key, limit_str, encrypt):
         return encryption.encrypt(original_data, encryption_key)
     return original_data
 
-def _perform_upload(ctx, local_path, remote_filename, secret_key, encrypt, tags, limit):
-    """Helper function to perform the upload of a single file."""
+def _perform_chunked_upload(ctx, local_path, remote_filename, secret_key, encrypt, tags, limit, file_id=None, version_number=None):
+    """
+    Performs a chunked file upload, allowing for resumption.
+    Handles file data, which may be pre-encrypted.
+    """
     log = ctx.obj['logger']
     storage = LocalStorage()
     conn = database.get_db_connection()
     cursor = conn.cursor()
+    upload_id = None
 
     try:
-        existing_file = cursor.execute('SELECT * FROM files WHERE filename = ?', (remote_filename,)).fetchone()
-        if existing_file:
-            log.warning(f"File '{remote_filename}' already exists. Use 'update' to create a new version.")
+        total_size = os.path.getsize(local_path)
+        if total_size == 0:
+            log.warning(f"File '{local_path}' is empty. Skipping upload.")
             return
+
+        num_chunks = math.ceil(total_size / DEFAULT_CHUNK_SIZE)
+
+        cursor.execute("SELECT * FROM uploads_in_progress WHERE remote_path = ?", (remote_filename,))
+        in_progress_upload = cursor.fetchone()
+
+        uploaded_chunk_numbers = set()
+        if in_progress_upload:
+            if in_progress_upload['total_size'] != total_size:
+                log.warning(f"File size of '{remote_filename}' has changed since last attempt. Restarting upload.")
+                storage.cleanup_incomplete_upload(in_progress_upload['id'])
+                cursor.execute("DELETE FROM uploads_in_progress WHERE id = ?", (in_progress_upload['id'],))
+                conn.commit()
+                in_progress_upload = None # Restart
+            else:
+                click.echo(f"Resuming upload for '{remote_filename}'.")
+                log.info(f"Resuming upload for '{remote_filename}'.")
+                upload_id = in_progress_upload['id']
+                cursor.execute("SELECT chunk_number FROM uploaded_chunks WHERE upload_id = ?", (upload_id,))
+                for row in cursor.fetchall():
+                    uploaded_chunk_numbers.add(row['chunk_number'])
+
+        if not in_progress_upload:
+            log.info(f"Starting new chunked upload for '{remote_filename}'.")
+            cursor.execute(
+                "INSERT INTO uploads_in_progress (file_id, remote_path, version_id, total_size, chunk_size, num_chunks) VALUES (?, ?, ?, ?, ?, ?)",
+                (file_id, remote_filename, version_number, total_size, DEFAULT_CHUNK_SIZE, num_chunks)
+            )
+            upload_id = cursor.lastrowid
+            conn.commit()
 
         cfg = config.get_config()
         limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
+        try:
+            limit_bps = throttler.parse_speed_limit(limit_str)
+        except ValueError as e:
+            log.error(e)
+            return
 
-        file_data_to_upload = _process_file_data(log, local_path, secret_key, limit_str, encrypt)
-        if file_data_to_upload is None: return
+        with open(local_path, 'rb') as f:
+            with tqdm(total=total_size, unit='B', unit_scale=True, desc=f"Uploading {os.path.basename(remote_filename)}", initial=len(uploaded_chunk_numbers) * DEFAULT_CHUNK_SIZE) as pbar:
+                for i in range(num_chunks):
+                    if i in uploaded_chunk_numbers:
+                        continue
 
-        storage_path = storage.save(file_data_to_upload)
-        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
-        total_size = len(file_data_to_upload)
+                    f.seek(i * DEFAULT_CHUNK_SIZE)
+                    chunk_data = f.read(DEFAULT_CHUNK_SIZE)
+                    if not chunk_data: break
 
-        cursor.execute('INSERT INTO files (filename) VALUES (?)', (remote_filename,))
-        file_id = cursor.lastrowid
+                    throttled_stream = throttler.ThrottledReader(io.BytesIO(chunk_data), limit_bps)
+                    chunk_to_save = throttled_stream.read()
+
+                    chunk_checksum = hashlib.sha256(chunk_to_save).hexdigest()
+                    storage.save_chunk(upload_id, i, chunk_to_save)
+
+                    cursor.execute(
+                        "INSERT INTO uploaded_chunks (upload_id, chunk_number, checksum) VALUES (?, ?, ?)",
+                        (upload_id, i, chunk_checksum)
+                    )
+                    conn.commit()
+                    pbar.update(len(chunk_data))
+
+        log.info(f"Assembling {num_chunks} chunks for '{remote_filename}'...")
+        storage_path = storage.assemble_chunks(upload_id, num_chunks)
+
+        # Verify final file by loading it back
+        final_data_for_checksum = storage.load(storage_path)
+        final_checksum = hashlib.sha256(final_data_for_checksum).hexdigest()
+        final_size = len(final_data_for_checksum)
+        del final_data_for_checksum
+
+        if file_id is None:
+            cursor.execute('INSERT OR IGNORE INTO files (filename) VALUES (?)', (remote_filename,))
+            file_id = cursor.execute('SELECT id FROM files WHERE filename = ?', (remote_filename,)).fetchone()['id']
+
+        if version_number is None:
+            latest_version_record = cursor.execute('SELECT MAX(version_number) as max_version FROM file_versions WHERE file_id = ?', (file_id,)).fetchone()
+            version_number = (latest_version_record['max_version'] or 0) + 1
 
         cursor.execute(
             'INSERT INTO file_versions (file_id, version_number, storage_path, size, checksum, is_encrypted) VALUES (?, ?, ?, ?, ?, ?)',
-            (file_id, 1, storage_path, total_size, final_checksum, encrypt)
+            (file_id, version_number, storage_path, final_size, final_checksum, encrypt)
         )
 
         if tags:
@@ -140,15 +213,19 @@ def _perform_upload(ctx, local_path, remote_filename, secret_key, encrypt, tags,
                     tag_id = cursor.execute('SELECT id FROM tags WHERE name = ?', (tag_name,)).fetchone()['id']
                     cursor.execute('INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)', (file_id, tag_id))
 
+        cursor.execute("DELETE FROM uploads_in_progress WHERE id = ?", (upload_id,))
         conn.commit()
-        log.info(f"File '{remote_filename}' (Version 1) uploaded successfully.")
-        click.echo(f"Upload complete for {remote_filename} (Version 1).")
+        log.info(f"File '{remote_filename}' (Version {version_number}) uploaded successfully.")
+        click.echo(f"Upload complete for {remote_filename} (Version {version_number}).")
 
     except Exception as e:
-        log.error(f"An error occurred during upload of '{local_path}': {e}")
+        log.error(f"An error occurred during chunked upload of '{local_path}': {e}", exc_info=True)
+        if upload_id:
+             log.info(f"Upload for '{remote_filename}' was not completed. It can be resumed later.")
         conn.rollback()
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 @cli.command()
 @click.argument('path', type=click.Path(exists=True))
@@ -163,6 +240,41 @@ def upload(ctx, path, secret_key, encrypt, tags, limit):
     if not is_owner(secret_key):
         log.error("Invalid or missing secret key. You do not have permission to upload.")
         return
+
+    def _process_and_upload(local_filepath, remote_path):
+        """Helper to process a single file for upload, handling encryption and existence checks."""
+        conn = database.get_db_connection()
+        try:
+            existing_file = conn.execute('SELECT id FROM files WHERE filename = ?', (remote_path,)).fetchone()
+            if existing_file:
+                log.warning(f"File '{remote_path}' already exists. Use 'update' to create a new version.")
+                return
+        finally:
+            conn.close()
+
+        path_to_upload = local_filepath
+        temp_file_handle = None
+        try:
+            if encrypt:
+                log.info(f"Encrypting '{os.path.basename(local_filepath)}' to a temporary file before upload...")
+                with open(local_filepath, 'rb') as f_in:
+                    original_data = f_in.read()
+
+                encryption_key = encryption.derive_key(secret_key)
+                encrypted_data = encryption.encrypt(original_data, encryption_key)
+
+                temp_file_handle = tempfile.NamedTemporaryFile(delete=False)
+                path_to_upload = temp_file_handle.name
+                temp_file_handle.write(encrypted_data)
+                temp_file_handle.close()
+                log.debug(f"Temporary encrypted file created at '{path_to_upload}'")
+
+            _perform_chunked_upload(ctx, path_to_upload, remote_path, secret_key, encrypt, tags, limit)
+
+        finally:
+            if temp_file_handle:
+                log.debug(f"Cleaning up temporary file '{temp_file_handle.name}'")
+                os.unlink(temp_file_handle.name)
 
     if os.path.isdir(path):
         log.info(f"Starting directory upload for '{path}'...")
@@ -179,12 +291,12 @@ def upload(ctx, path, secret_key, encrypt, tags, limit):
             for local_filepath in files_to_upload:
                 remote_path = os.path.normpath(local_filepath).replace(os.sep, '/')
                 pbar.set_description(f"Uploading {os.path.basename(remote_path)}")
-                _perform_upload(ctx, local_filepath, remote_path, secret_key, encrypt, tags, limit)
+                _process_and_upload(local_filepath, remote_path)
                 pbar.update(1)
         log.info(f"Directory upload complete for '{path}'.")
     else:
         remote_filename = os.path.basename(path)
-        _perform_upload(ctx, path, remote_filename, secret_key, encrypt, tags, limit)
+        _process_and_upload(path, remote_filename)
 
 @cli.command()
 @click.argument('filename')
@@ -200,51 +312,49 @@ def update(ctx, filename, new_filepath, secret_key, encrypt, limit):
         log.error("Invalid or missing secret key. You do not have permission to update.")
         return
 
-    storage = LocalStorage()
     conn = database.get_db_connection()
-    cursor = conn.cursor()
-
-    dir_check_query = "SELECT 1 FROM files WHERE filename LIKE ? LIMIT 1"
-    is_dir = conn.execute(dir_check_query, (f"{filename}/%",)).fetchone()
-    if is_dir:
-        log.error(f"The path '{filename}' corresponds to a directory. The 'update' command can only be used on individual files.")
-        conn.close()
-        return
-
-    file_record = cursor.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
-    if not file_record:
-        log.error(f"File '{filename}' not found. Use 'upload' to create it first.")
-        conn.close()
-        return
-    file_id = file_record['id']
-
-    latest_version_record = cursor.execute('SELECT MAX(version_number) as max_version FROM file_versions WHERE file_id = ?', (file_id,)).fetchone()
-    new_version_number = (latest_version_record['max_version'] or 0) + 1
-
-    cfg = config.get_config()
-    limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
-
     try:
-        file_data_to_upload = _process_file_data(log, new_filepath, secret_key, limit_str, encrypt)
-        if file_data_to_upload is None: raise Exception("File processing failed.")
+        dir_check_query = "SELECT 1 FROM files WHERE filename LIKE ? LIMIT 1"
+        is_dir = conn.execute(dir_check_query, (f"{filename}/%",)).fetchone()
+        if is_dir:
+            log.error(f"The path '{filename}' corresponds to a directory. The 'update' command can only be used on individual files.")
+            return
 
-        storage_path = storage.save(file_data_to_upload)
-        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
-        total_size = len(file_data_to_upload)
+        file_record = conn.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
+        if not file_record:
+            log.error(f"File '{filename}' not found. Use 'upload' to create it first.")
+            return
+        file_id = file_record['id']
 
-        cursor.execute(
-            'INSERT INTO file_versions (file_id, version_number, storage_path, size, checksum, is_encrypted) VALUES (?, ?, ?, ?, ?, ?)',
-            (file_id, new_version_number, storage_path, total_size, final_checksum, encrypt)
-        )
-        conn.commit()
-        log.info(f"Successfully uploaded version {new_version_number} of '{filename}'.")
-        click.echo(f"Upload complete for {filename} (Version {new_version_number}).")
+        latest_version_record = conn.execute('SELECT MAX(version_number) as max_version FROM file_versions WHERE file_id = ?', (file_id,)).fetchone()
+        new_version_number = (latest_version_record['max_version'] or 0) + 1
 
-    except Exception as e:
-        log.error(f"An error occurred during update: {e}")
-        conn.rollback()
+        path_to_upload = new_filepath
+        temp_file_handle = None
+        try:
+            if encrypt:
+                log.info(f"Encrypting '{os.path.basename(new_filepath)}' to a temporary file before update...")
+                with open(new_filepath, 'rb') as f_in:
+                    original_data = f_in.read()
+
+                encryption_key = encryption.derive_key(secret_key)
+                encrypted_data = encryption.encrypt(original_data, encryption_key)
+
+                temp_file_handle = tempfile.NamedTemporaryFile(delete=False)
+                path_to_upload = temp_file_handle.name
+                temp_file_handle.write(encrypted_data)
+                temp_file_handle.close()
+                log.debug(f"Temporary encrypted file for update created at '{path_to_upload}'")
+
+            _perform_chunked_upload(ctx, path_to_upload, filename, secret_key, encrypt, None, limit, file_id=file_id, version_number=new_version_number)
+
+        finally:
+            if temp_file_handle:
+                log.debug(f"Cleaning up temporary file '{temp_file_handle.name}'")
+                os.unlink(temp_file_handle.name)
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 @cli.command()
 @click.argument('remote_path')
@@ -300,78 +410,95 @@ def delete(ctx, remote_path, secret_key):
     finally:
         conn.close()
 
-def _perform_download(ctx, filename, output_path, secret_key, limit, version):
-    """Helper function to download a single file."""
+def _perform_download(ctx, filename, output_path, secret_key, limit, version, resume):
+    """Helper function to download a single file, with resume support."""
     log = ctx.obj['logger']
     conn = database.get_db_connection()
-
-    file_record = conn.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
-    if not file_record:
-        log.error(f"File '{filename}' not found.")
-        conn.close()
-        return False
-    file_id = file_record['id']
-
-    version_record = None
-    if version:
-        version_record = conn.execute('SELECT * FROM file_versions WHERE file_id = ? AND version_number = ?', (file_id, version)).fetchone()
-        if not version_record:
-            log.error(f"Version {version} for file '{filename}' not found.")
-            conn.close()
-            return False
-    else:
-        version_record = conn.execute('SELECT * FROM file_versions WHERE file_id = ? ORDER BY version_number DESC LIMIT 1', (file_id,)).fetchone()
-        if not version_record:
-            log.error(f"No versions found for file '{filename}'.")
-            conn.close()
-            return False
-
     storage = LocalStorage()
-    file_data = storage.load(version_record['storage_path'])
-    if not file_data:
-        log.error(f"Error: File version data for '{filename}' (Version {version_record['version_number']}) is missing from storage.")
-        conn.close()
-        return False
+    file_stream = None
+    output_file = None
 
-    downloaded_checksum = hashlib.sha256(file_data).hexdigest()
-    if downloaded_checksum != version_record['checksum']:
-        log.error(f"Error: Checksum mismatch for '{filename}' (Version {version_record['version_number']}). The downloaded file may be corrupt.")
-        conn.close()
-        return False
-
-    decrypted_data = None
-    if version_record['is_encrypted']:
-        if not secret_key:
-            log.error(f"File '{filename}' is encrypted. Please provide the --secret-key to decrypt it.")
-            conn.close()
-            return False
-        try:
-            encryption_key = encryption.derive_key(secret_key)
-            decrypted_data = encryption.decrypt(file_data, encryption_key)
-        except ValueError as e:
-            log.error(f"Decryption failed for '{filename}': {e}")
-            conn.close()
-            return False
-    else:
-        decrypted_data = file_data
-
-    cfg = config.get_config()
-    limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
     try:
+        file_record = conn.execute('SELECT id FROM files WHERE filename = ?', (filename,)).fetchone()
+        if not file_record:
+            log.error(f"File '{filename}' not found.")
+            return False
+        file_id = file_record['id']
+
+        version_sql = 'SELECT * FROM file_versions WHERE file_id = ?'
+        params = [file_id]
+        if version:
+            version_sql += ' AND version_number = ?'
+            params.append(version)
+        else:
+            version_sql += ' ORDER BY version_number DESC LIMIT 1'
+
+        version_record = conn.execute(version_sql, params).fetchone()
+        if not version_record:
+            v_str = f"Version {version}" if version else "Any version"
+            log.error(f"{v_str} for file '{filename}' not found.")
+            return False
+
+        # --- Decryption and Stream Handling ---
+        # The current encryption is all-or-nothing, so we must decrypt to a temp file first
+        # to allow for resumable downloads of the decrypted content.
+        storage_stream = storage.open_for_reading(version_record['storage_path'])
+        if not storage_stream:
+            log.error(f"Error: File data for '{filename}' (v{version_record['version_number']}) is missing from storage.")
+            return False
+
+        data_to_read_from = storage_stream
+        temp_decrypted_path = None
+        if version_record['is_encrypted']:
+            if not secret_key:
+                log.error(f"File '{filename}' is encrypted. Please provide --secret-key.")
+                return False
+            try:
+                log.debug("File is encrypted, decrypting to a temporary location for transfer.")
+                encrypted_data = storage_stream.read()
+                encryption_key = encryption.derive_key(secret_key)
+                decrypted_data = encryption.decrypt(encrypted_data, encryption_key)
+
+                with tempfile.NamedTemporaryFile(delete=False) as temp_f:
+                    temp_decrypted_path = temp_f.name
+                    temp_f.write(decrypted_data)
+
+                data_to_read_from = open(temp_decrypted_path, 'rb')
+                log.debug(f"Temporary decrypted file is at {temp_decrypted_path}")
+
+            except ValueError as e:
+                log.error(f"Decryption failed for '{filename}': {e}")
+                return False
+            finally:
+                storage_stream.close()
+
+        # --- Resume Logic ---
+        start_byte = 0
+        file_mode = 'wb'
+        if resume:
+            if os.path.exists(output_path):
+                start_byte = os.path.getsize(output_path)
+                file_mode = 'ab'
+                click.echo(f"Resuming download for '{output_path}' from byte {start_byte}.")
+                log.info(f"Resuming download for '{output_path}' from byte {start_byte}.")
+
+        data_to_read_from.seek(start_byte)
+
+        cfg = config.get_config()
+        limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
         limit_bps = throttler.parse_speed_limit(limit_str)
-    except ValueError as e:
-        log.error(e)
-        conn.close()
-        return False
 
-    output_dir = os.path.dirname(output_path)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
+        output_dir = os.path.dirname(output_path)
+        if output_dir: os.makedirs(output_dir, exist_ok=True)
 
-    with open(output_path, 'wb') as f:
-        data_stream = io.BytesIO(decrypted_data)
-        throttled_stream = throttler.ThrottledReader(data_stream, limit_bps)
-        with tqdm(total=len(decrypted_data), unit='B', unit_scale=True, desc=f"Downloading {filename} v{version_record['version_number']}") as pbar:
+        total_size = version_record['size']
+        throttled_stream = throttler.ThrottledReader(data_to_read_from, limit_bps)
+
+        with open(output_path, file_mode) as f, tqdm(
+            total=total_size, unit='B', unit_scale=True,
+            desc=f"Downloading {filename} v{version_record['version_number']}",
+            initial=start_byte
+        ) as pbar:
             while True:
                 chunk = throttled_stream.read(4096)
                 if not chunk:
@@ -379,9 +506,36 @@ def _perform_download(ctx, filename, output_path, secret_key, limit, version):
                 f.write(chunk)
                 pbar.update(len(chunk))
 
-    log.info(f"File '{filename}' (Version {version_record['version_number']}) downloaded successfully to '{output_path}'.")
-    conn.close()
-    return True
+        # --- Verification ---
+        final_size = os.path.getsize(output_path)
+        if final_size != total_size:
+            log.error(f"Download incomplete for '{output_path}'. Expected {total_size} bytes, got {final_size}.")
+            return False
+
+        log.debug("Verifying checksum of downloaded file...")
+        hasher = hashlib.sha256()
+        with open(output_path, 'rb') as f:
+            while chunk := f.read(8192):
+                hasher.update(chunk)
+        downloaded_checksum = hasher.hexdigest()
+
+        if downloaded_checksum != version_record['checksum']:
+             log.error(f"Error: Checksum mismatch for '{filename}' (v{version_record['version_number']}). File may be corrupt.")
+             return False
+
+        click.echo(f"File '{filename}' (v{version_record['version_number']}) downloaded successfully to '{output_path}'.")
+        log.info(f"File '{filename}' (v{version_record['version_number']}) downloaded successfully to '{output_path}'.")
+        return True
+
+    except Exception as e:
+        log.error(f"An error occurred during download: {e}", exc_info=True)
+        return False
+    finally:
+        if conn: conn.close()
+        if file_stream: file_stream.close()
+        if temp_decrypted_path:
+            log.debug(f"Cleaning up temporary decrypted file: {temp_decrypted_path}")
+            os.unlink(temp_decrypted_path)
 
 @cli.command()
 @click.argument('remote_path')
@@ -389,8 +543,9 @@ def _perform_download(ctx, filename, output_path, secret_key, limit, version):
 @click.option('--secret-key', help='The secret key for decryption if the file is encrypted.')
 @click.option('--limit', help='Set a speed limit for this transfer (e.g., "1.5MB/s"). Overrides the default.')
 @click.option('--version', type=int, help='The version number to download. Only applies to single file downloads.')
+@click.option('--resume', is_flag=True, default=False, help='Resume an incomplete download.')
 @click.pass_context
-def download(ctx, remote_path, output, secret_key, limit, version):
+def download(ctx, remote_path, output, secret_key, limit, version, resume):
     """Downloads a file or an entire directory."""
     log = ctx.obj['logger']
     conn = database.get_db_connection()
@@ -410,6 +565,8 @@ def download(ctx, remote_path, output, secret_key, limit, version):
     if is_directory:
         if version:
             log.warning("--version flag is ignored when downloading a directory.")
+        if resume:
+            log.info("Resume is enabled for all files in the directory.")
 
         output_base = output if output else os.path.basename(search_path)
         log.info(f"Starting directory download for '{search_path}' to local path '{output_base}'...")
@@ -419,12 +576,12 @@ def download(ctx, remote_path, output, secret_key, limit, version):
                 filename = file_record['filename']
                 pbar.set_description(f"Downloading {filename}")
                 local_save_path = os.path.join(output_base, filename)
-                _perform_download(ctx, filename, local_save_path, secret_key, limit, None)
+                _perform_download(ctx, filename, local_save_path, secret_key, limit, None, resume)
                 pbar.update(1)
         log.info(f"Directory download complete for '{search_path}'.")
     else:
         output_path = output if output else os.path.basename(search_path)
-        _perform_download(ctx, search_path, output_path, secret_key, limit, version)
+        _perform_download(ctx, search_path, output_path, secret_key, limit, version, resume)
 
     conn.close()
 

@@ -54,14 +54,18 @@ def init_db():
         )
     ''')
 
-    # Create 'uploads_in_progress' table (no changes needed)
+    # Create 'uploads_in_progress' table
     cursor.execute('''
         CREATE TABLE uploads_in_progress (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename TEXT NOT NULL,
+            file_id INTEGER,
+            remote_path TEXT NOT NULL,
+            version_id INTEGER,
             total_size INTEGER NOT NULL,
             chunk_size INTEGER NOT NULL,
-            upload_started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            num_chunks INTEGER NOT NULL,
+            upload_started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE
         )
     ''')
 
