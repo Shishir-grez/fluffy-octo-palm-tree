@@ -5,6 +5,8 @@ import hashlib
 import sqlite3
 import logging
 import io
+import secrets
+from datetime import datetime, timedelta
 from tqdm import tqdm
 from . import config
 from . import database
@@ -745,6 +747,191 @@ def add_user(ctx, username, secret_key):
     except Exception as e:
         log.error(f"An error occurred while creating the user: {e}")
         conn.rollback()
+    finally:
+        if conn:
+            conn.close()
+
+@cli.group()
+@click.pass_context
+def share(ctx):
+    """Manages sharable links for files."""
+    pass
+
+@share.command(name='create')
+@click.argument('filename')
+@click.option('--username', required=True, help='Your username.')
+@click.option('--secret-key', required=True, help='Your secret key.')
+@click.option('--version', type=int, help='The specific version of the file to share. Defaults to the latest version.')
+@click.option('--expires-in', help='Set an expiration time for the link (e.g., "1h", "30m", "7d").')
+@click.option('--password', help='Protect the link with a password.')
+@click.pass_context
+def create_share_link(ctx, filename, username, secret_key, version, expires_in, password):
+    """Creates a sharable link for a file."""
+    log = ctx.obj['logger']
+    user_id = authenticate_user(username, secret_key)
+    if not user_id:
+        log.error("Authentication failed. Please check your username and secret key.")
+        return
+
+    conn = database.get_db_connection()
+    try:
+        file_record = conn.execute('SELECT id FROM files WHERE filename = ? AND user_id = ?', (filename, user_id)).fetchone()
+        if not file_record:
+            log.error(f"File '{filename}' not found for user '{username}'.")
+            return
+        file_id = file_record['id']
+
+        version_record = None
+        if version:
+            version_record = conn.execute('SELECT id FROM file_versions WHERE file_id = ? AND version_number = ?', (file_id, version)).fetchone()
+            if not version_record:
+                log.error(f"Version {version} for file '{filename}' not found.")
+                return
+        else:
+            version_record = conn.execute('SELECT id FROM file_versions WHERE file_id = ? ORDER BY version_number DESC LIMIT 1', (file_id,)).fetchone()
+            if not version_record:
+                log.error(f"No versions found for file '{filename}'.")
+                return
+        file_version_id = version_record['id']
+
+        expires_at = None
+        if expires_in:
+            try:
+                duration_val = int(expires_in[:-1])
+                duration_unit = expires_in[-1].lower()
+                if duration_unit == 'h':
+                    delta = timedelta(hours=duration_val)
+                elif duration_unit == 'm':
+                    delta = timedelta(minutes=duration_val)
+                elif duration_unit == 'd':
+                    delta = timedelta(days=duration_val)
+                else:
+                    raise ValueError("Invalid time unit. Use 'h', 'm', or 'd'.")
+                expires_at = datetime.utcnow() + delta
+            except (ValueError, TypeError):
+                log.error("Invalid format for --expires-in. Use a format like '24h', '30m', or '7d'.")
+                return
+
+        password_hash = config.hash_key(password) if password else None
+        token = secrets.token_urlsafe(16)
+
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO share_links (token, file_version_id, expires_at, password_hash) VALUES (?, ?, ?, ?)",
+            (token, file_version_id, expires_at, password_hash)
+        )
+        conn.commit()
+
+        share_url = f"fileservice access-link {token}"
+        log.info(f"Sharable link created for '{filename}'.")
+        click.echo("Share link created successfully!")
+        click.echo(f"  Token: {token}")
+        click.echo(f"  To use, run: {share_url}")
+        if expires_at:
+            click.echo(f"  Expires at (UTC): {expires_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        if password:
+            click.echo("  This link is password protected.")
+
+    except Exception as e:
+        log.error(f"An error occurred while creating the share link: {e}")
+        conn.rollback()
+    finally:
+        if conn:
+            conn.close()
+
+def _download_from_storage(storage_path, output_path, log, checksum_to_verify, file_size, file_info_for_log):
+    """A generic helper to download a file from a storage path and verify it."""
+    storage = LocalStorage()
+    file_data = storage.load(storage_path)
+    if not file_data:
+        log.error(f"Error: File data for '{file_info_for_log}' is missing from storage.")
+        return False
+
+    downloaded_checksum = hashlib.sha256(file_data).hexdigest()
+    if downloaded_checksum != checksum_to_verify:
+        log.error(f"Error: Checksum mismatch for '{file_info_for_log}'. The downloaded file may be corrupt.")
+        return False
+
+    output_dir = os.path.dirname(output_path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+    with open(output_path, 'wb') as f:
+        data_stream = io.BytesIO(file_data)
+        # Note: No throttling on public links for now, but could be added here
+        with tqdm(total=file_size, unit='B', unit_scale=True, desc=f"Downloading {file_info_for_log}") as pbar:
+            while True:
+                chunk = data_stream.read(4096)
+                if not chunk:
+                    break
+                f.write(chunk)
+                pbar.update(len(chunk))
+
+    click.echo(f"File downloaded successfully to '{output_path}'.")
+    log.info(f"File '{file_info_for_log}' downloaded successfully to '{output_path}'.")
+    return True
+
+@cli.command(name='access-link')
+@click.argument('token')
+@click.option('--output', required=True, help="The local path to save the downloaded file.")
+@click.pass_context
+def access_link(ctx, token, output):
+    """Accesses a file via a sharable link token."""
+    log = ctx.obj['logger']
+    conn = database.get_db_connection()
+
+    try:
+        link_record = conn.execute("SELECT * FROM share_links WHERE token = ?", (token,)).fetchone()
+
+        if not link_record:
+            click.echo("Invalid share token.")
+            log.error("Invalid share token.")
+            return
+
+        if link_record['expires_at'] and datetime.utcnow() > datetime.fromisoformat(link_record['expires_at']):
+            click.echo("This share link has expired.")
+            log.error("This share link has expired.")
+            return
+
+        if link_record['password_hash']:
+            password = click.prompt("Password", hide_input=True)
+            if config.hash_key(password) != link_record['password_hash']:
+                click.echo("Incorrect password.")
+                log.error("Incorrect password.")
+                return
+
+        version_record = conn.execute(
+            """
+            SELECT v.storage_path, v.checksum, v.size, v.is_encrypted, f.filename, v.version_number
+            FROM file_versions v
+            JOIN files f ON v.file_id = f.id
+            WHERE v.id = ?
+            """,
+            (link_record['file_version_id'],)
+        ).fetchone()
+
+        if not version_record:
+            click.echo("The file associated with this link could not be found.")
+            log.error("The file associated with this link could not be found.")
+            return
+
+        if version_record['is_encrypted']:
+            click.echo("Cannot download an encrypted file via a public link. The file owner must decrypt it first.")
+            log.error("Cannot download an encrypted file via a public link. The file owner must decrypt it first.")
+            return
+
+        file_info_str = f"{version_record['filename']} (v{version_record['version_number']})"
+        _download_from_storage(
+            version_record['storage_path'],
+            output,
+            log,
+            version_record['checksum'],
+            version_record['size'],
+            file_info_str
+        )
+
+    except Exception as e:
+        log.error(f"An error occurred while accessing the link: {e}")
     finally:
         if conn:
             conn.close()

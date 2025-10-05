@@ -23,6 +23,7 @@ def init_db():
     cursor = conn.cursor()
 
     # Drop tables in reverse order of dependency to avoid foreign key constraint errors
+    cursor.execute('DROP TABLE IF EXISTS share_links')
     cursor.execute('DROP TABLE IF EXISTS file_tags')
     cursor.execute('DROP TABLE IF EXISTS tags')
     cursor.execute('DROP TABLE IF EXISTS uploaded_chunks')
@@ -105,6 +106,19 @@ def init_db():
             FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE,
             FOREIGN KEY (tag_id) REFERENCES tags (id) ON DELETE CASCADE,
             PRIMARY KEY (file_id, tag_id)
+        )
+    ''')
+
+    # Create 'share_links' table for sharing files publicly
+    cursor.execute('''
+        CREATE TABLE share_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token TEXT NOT NULL UNIQUE,
+            file_version_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP,
+            password_hash TEXT,
+            FOREIGN KEY (file_version_id) REFERENCES file_versions (id) ON DELETE CASCADE
         )
     ''')
 
