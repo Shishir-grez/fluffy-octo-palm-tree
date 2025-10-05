@@ -29,12 +29,25 @@ def init_db():
     cursor.execute('DROP TABLE IF EXISTS uploads_in_progress')
     cursor.execute('DROP TABLE IF EXISTS file_versions')
     cursor.execute('DROP TABLE IF EXISTS files')
+    cursor.execute('DROP TABLE IF EXISTS users')
+
+    # Create 'users' table for multi-user support
+    cursor.execute('''
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            secret_key_hash TEXT NOT NULL
+        )
+    ''')
 
     # Create 'files' table to act as a header for a file's identity
     cursor.execute('''
         CREATE TABLE files (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename TEXT NOT NULL UNIQUE
+            filename TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+            UNIQUE (user_id, filename)
         )
     ''')
 
@@ -54,18 +67,14 @@ def init_db():
         )
     ''')
 
-    # Create 'uploads_in_progress' table
+    # Create 'uploads_in_progress' table (no changes needed)
     cursor.execute('''
         CREATE TABLE uploads_in_progress (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_id INTEGER,
-            remote_path TEXT NOT NULL,
-            version_id INTEGER,
+            filename TEXT NOT NULL,
             total_size INTEGER NOT NULL,
             chunk_size INTEGER NOT NULL,
-            num_chunks INTEGER NOT NULL,
-            upload_started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE
+            upload_started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
 

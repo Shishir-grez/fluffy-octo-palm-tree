@@ -80,13 +80,6 @@ class LocalStorage(Storage):
         with open(filepath, 'rb') as f:
             return f.read()
 
-    def open_for_reading(self, storage_path: str):
-        """Returns a file-like object for reading a file from storage."""
-        filepath = os.path.join(UPLOADS_DIR, storage_path)
-        if not os.path.exists(filepath):
-            return None
-        return open(filepath, 'rb')
-
     def delete(self, storage_path: str):
         """Deletes a file from the uploads directory given its unique storage path."""
         filepath = os.path.join(UPLOADS_DIR, storage_path)
