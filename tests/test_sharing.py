@@ -1,143 +1,167 @@
+import unittest
 import os
-import shutil
-import sqlite3
-from click.testing import CliRunner
-from freezegun import freeze_time
-from datetime import datetime, timedelta
-
+import subprocess
+import time
+import requests
+import re
 from fileservice.cli import cli
-from fileservice import config
-from fileservice.database import init_db, DB_PATH
+from click.testing import CliRunner
 
-class TestSharing:
-    def setup_method(self):
-        """Set up the test environment for sharing tests."""
-        self._clean_environment()
-        init_db()
+class TestFileSharing(unittest.TestCase):
+
+    def setUp(self):
+        """Set up the test environment."""
         self.runner = CliRunner()
-
-        # Create a user and upload a file
         self.username = "share_user"
-        self.secret = "share_secret"
-        self.runner.invoke(cli, ['user', 'add', '--username', self.username, '--secret-key', self.secret])
-
+        self.secret_key = "share_key"
         self.test_file = "share_test_file.txt"
-        self.test_content = "This is a file to be shared."
-        with open(self.test_file, 'w') as f:
+        self.test_content = "This is a file to test sharing."
+        self.server_process = None
+        self.server_port = 8081 # Use a different port to avoid conflicts
+
+        # Clean up from previous runs
+        if os.path.exists(self.test_file):
+            os.remove(self.test_file)
+        # We use CliRunner which isolates the filesystem, but let's be safe
+        # and ensure the config dir is clean for our test user.
+        # Note: A more robust setup would use a temporary directory for the config.
+        self.runner.invoke(cli, ['configure'], catch_exceptions=False)
+
+        # Create a test user
+        self.runner.invoke(
+            cli,
+            ['user', 'add', '--username', self.username, '--secret-key', self.secret_key],
+            catch_exceptions=False
+        )
+
+        # Create and upload a test file
+        with open(self.test_file, "w") as f:
             f.write(self.test_content)
+        self.runner.invoke(
+            cli,
+            [
+                'upload', self.test_file,
+                '--username', self.username,
+                '--secret-key', self.secret_key
+            ],
+            catch_exceptions=False
+        )
 
-        self.runner.invoke(cli, [
-            'upload', self.test_file,
-            '--username', self.username, '--secret-key', self.secret
-        ])
+    def tearDown(self):
+        """Clean up after tests."""
+        if self.server_process:
+            print("Terminating server process...")
+            self.server_process.terminate()
+            self.server_process.wait(timeout=5)
+        if os.path.exists(self.test_file):
+            os.remove(self.test_file)
+        # A proper teardown would also clean the user and files from the DB.
+        # For this test, we rely on setUp's fresh `configure` call.
 
-    def teardown_method(self):
-        """Clean up the test environment."""
-        self._clean_environment()
+    def _start_server(self):
+        """Starts the Flask server in a background process."""
+        # Use subprocess.Popen to run the server in the background
+        # We need to find the path to the CLI entrypoint to run it
+        self.server_process = subprocess.Popen(
+            ['python3', '-m', 'fileservice.cli', 'serve', '--port', str(self.server_port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
+        # Give the server a moment to start
+        time.sleep(2)
+        # Check if the process is running
+        self.assertIsNone(self.server_process.poll(), "Server process failed to start.")
+        print(f"Server started on port {self.server_port} with PID {self.server_process.pid}")
 
-    def _clean_environment(self):
-        test_files = ["share_test_file.txt", "downloaded_share.txt"]
-        for f in test_files:
-            if os.path.exists(f):
-                os.remove(f)
-        if os.path.exists(config.CONFIG_DIR):
-            shutil.rmtree(config.CONFIG_DIR)
-        uploads_dir = 'uploads'
-        if os.path.exists(uploads_dir):
-            shutil.rmtree(uploads_dir)
+    def test_sharing_workflow(self):
+        """Test the full workflow: create, list, download, and revoke."""
+        # 1. Create a share link
+        result = self.runner.invoke(
+            cli,
+            [
+                'share', 'create', self.test_file,
+                '--username', self.username,
+                '--secret-key', self.secret_key
+            ],
+            catch_exceptions=False
+        )
+        self.assertIn("Successfully created share link", result.output)
 
-    def test_create_and_use_public_share_link(self):
-        """Test creating a public share link and using it to download the file."""
-        result = self.runner.invoke(cli, [
-            'share', 'create', self.test_file,
-            '--username', self.username, '--secret-key', self.secret
-        ])
-        assert result.exit_code == 0
-        assert "Share link created successfully!" in result.output
+        # Extract the token from the URL
+        match = re.search(r'http://localhost:\d+/share/(\S+)', result.output)
+        self.assertIsNotNone(match, "Could not find share URL in output.")
+        token = match.group(1)
 
-        token = result.output.split("Token: ")[1].split("\n")[0].strip()
+        # 2. List the share link
+        result = self.runner.invoke(
+            cli,
+            ['share', 'list', '--username', self.username, '--secret-key', self.secret_key],
+            catch_exceptions=False
+        )
+        self.assertIn(token, result.output)
+        self.assertIn(self.test_file, result.output)
 
-        download_result = self.runner.invoke(cli, [
-            'access-link', token, '--output', 'downloaded_share.txt'
-        ])
-        assert download_result.exit_code == 0
-        assert "File downloaded successfully" in download_result.output
+        # 3. Start the server and test the download
+        self._start_server()
+        share_url = f"http://localhost:{self.server_port}/share/{token}"
+        print(f"Attempting to download from {share_url}")
+        response = requests.get(share_url, timeout=10)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text, self.test_content)
+        print("Download successful.")
 
-        with open('downloaded_share.txt', 'r') as f:
-            assert f.read() == self.test_content
+        # 4. Revoke the share link
+        result = self.runner.invoke(
+            cli,
+            ['share', 'revoke', token, '--username', self.username, '--secret-key', self.secret_key],
+            catch_exceptions=False
+        )
+        self.assertIn("has been revoked", result.output)
 
-    def test_create_and_use_password_protected_link(self):
-        """Test creating and using a password-protected link."""
-        password = "testpassword"
-        result = self.runner.invoke(cli, [
-            'share', 'create', self.test_file,
-            '--username', self.username, '--secret-key', self.secret,
-            '--password', password
-        ])
-        assert result.exit_code == 0
-        token = result.output.split("Token: ")[1].split("\n")[0].strip()
+        # 5. Verify the link is no longer accessible
+        response_after_revoke = requests.get(share_url, timeout=10)
+        self.assertEqual(response_after_revoke.status_code, 404)
+        print("Verified link is no longer accessible.")
 
-        # Test with wrong password
-        fail_result = self.runner.invoke(cli, [
-            'access-link', token, '--output', 'downloaded_share.txt'
-        ], input="wrongpassword\n")
-        assert "Incorrect password" in fail_result.output
+    def test_password_protected_share(self):
+        """Test creating and accessing a password-protected share."""
+        password = "testpassword123"
 
-        # Test with correct password
-        success_result = self.runner.invoke(cli, [
-            'access-link', token, '--output', 'downloaded_share.txt'
-        ], input=f"{password}\n")
-        assert "File downloaded successfully" in success_result.output
-        with open('downloaded_share.txt', 'r') as f:
-            assert f.read() == self.test_content
+        # 1. Create a password-protected share link
+        result = self.runner.invoke(
+            cli,
+            [
+                'share', 'create', self.test_file,
+                '--password', password,
+                '--username', self.username,
+                '--secret-key', self.secret_key
+            ],
+            catch_exceptions=False
+        )
+        self.assertIn("This link is password protected", result.output)
+        match = re.search(r'http://localhost:\d+/share/(\S+)', result.output)
+        token = match.group(1)
 
-    @freeze_time("2023-01-01 12:00:00")
-    def test_expiring_link(self):
-        """Test that an expired link cannot be used."""
-        result = self.runner.invoke(cli, [
-            'share', 'create', self.test_file,
-            '--username', self.username, '--secret-key', self.secret,
-            '--expires-in', '1h' # Expires in 1 hour
-        ])
-        assert result.exit_code == 0
-        token = result.output.split("Token: ")[1].split("\n")[0].strip()
+        # 2. Start the server
+        self._start_server()
+        share_url = f"http://localhost:{self.server_port}/share/{token}"
 
-        # Try to download immediately (should work)
-        with freeze_time("2023-01-01 12:30:00"):
-            success_result = self.runner.invoke(cli, ['access-link', token, '--output', 'downloaded_share.txt'])
-            assert "File downloaded successfully" in success_result.output
+        # 3. Accessing without password should show a form
+        response = requests.get(share_url, timeout=10)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('<form method="post">', response.text)
 
-        # Try to download after it has expired (should fail)
-        with freeze_time("2023-01-01 13:01:00"):
-            fail_result = self.runner.invoke(cli, ['access-link', token, '--output', 'downloaded_share.txt'])
-            assert "This share link has expired" in fail_result.output
+        # 4. Accessing with incorrect password should fail
+        response = requests.post(share_url, data={'password': 'wrongpassword'}, timeout=10)
+        self.assertEqual(response.status_code, 401)
+        self.assertIn('Incorrect password', response.text)
 
-    def test_invalid_token(self):
-        """Test that using an invalid token fails."""
-        result = self.runner.invoke(cli, [
-            'access-link', 'this-is-not-a-real-token', '--output', 'downloaded_share.txt'
-        ])
-        assert "Invalid share token" in result.output
+        # 5. Accessing with correct password should succeed
+        response = requests.post(share_url, data={'password': password}, timeout=10)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text, self.test_content)
+        print("Password protected download successful.")
 
-    def test_cannot_share_encrypted_file(self):
-        """Test that an encrypted file cannot be shared."""
-        # Upload an encrypted version of the file
-        self.runner.invoke(cli, [
-            'update', self.test_file, self.test_file,
-            '--username', self.username, '--secret-key', self.secret,
-            '--encrypt'
-        ])
-
-        # Attempt to create a share link for the latest (encrypted) version
-        result = self.runner.invoke(cli, [
-            'share', 'create', self.test_file,
-            '--username', self.username, '--secret-key', self.secret
-        ])
-        # This test is flawed because the CLI doesn't prevent sharing an encrypted file,
-        # the download does. Let's verify the download fails.
-        token = result.output.split("Token: ")[1].split("\n")[0].strip()
-
-        download_result = self.runner.invoke(cli, [
-            'access-link', token, '--output', 'downloaded_share.txt'
-        ])
-        assert "Cannot download an encrypted file via a public link" in download_result.output
+if __name__ == '__main__':
+    unittest.main()

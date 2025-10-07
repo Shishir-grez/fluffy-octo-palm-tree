@@ -23,11 +23,11 @@ def init_db():
     cursor = conn.cursor()
 
     # Drop tables in reverse order of dependency to avoid foreign key constraint errors
-    cursor.execute('DROP TABLE IF EXISTS share_links')
     cursor.execute('DROP TABLE IF EXISTS file_tags')
     cursor.execute('DROP TABLE IF EXISTS tags')
     cursor.execute('DROP TABLE IF EXISTS uploaded_chunks')
     cursor.execute('DROP TABLE IF EXISTS uploads_in_progress')
+    cursor.execute('DROP TABLE IF EXISTS shares')
     cursor.execute('DROP TABLE IF EXISTS file_versions')
     cursor.execute('DROP TABLE IF EXISTS files')
     cursor.execute('DROP TABLE IF EXISTS users')
@@ -68,6 +68,21 @@ def init_db():
         )
     ''')
 
+    # Create 'shares' table for managing shareable links
+    cursor.execute('''
+        CREATE TABLE shares (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token TEXT NOT NULL UNIQUE,
+            file_version_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP,
+            password_hash TEXT,
+            FOREIGN KEY (file_version_id) REFERENCES file_versions (id) ON DELETE CASCADE
+        )
+    ''')
+    # Add an index on the token for faster lookups
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_shares_token ON shares (token)')
+
     # Create 'uploads_in_progress' table (no changes needed)
     cursor.execute('''
         CREATE TABLE uploads_in_progress (
@@ -106,19 +121,6 @@ def init_db():
             FOREIGN KEY (file_id) REFERENCES files (id) ON DELETE CASCADE,
             FOREIGN KEY (tag_id) REFERENCES tags (id) ON DELETE CASCADE,
             PRIMARY KEY (file_id, tag_id)
-        )
-    ''')
-
-    # Create 'share_links' table for sharing files publicly
-    cursor.execute('''
-        CREATE TABLE share_links (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            token TEXT NOT NULL UNIQUE,
-            file_version_id INTEGER NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            expires_at TIMESTAMP,
-            password_hash TEXT,
-            FOREIGN KEY (file_version_id) REFERENCES file_versions (id) ON DELETE CASCADE
         )
     ''')
 
