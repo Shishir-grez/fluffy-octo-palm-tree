@@ -12,24 +12,62 @@ from . import throttler
 from .local_storage import LocalStorage
 
 def _process_file_data(log, filepath, secret_key, limit_str, encrypt):
-    """Helper function to read, throttle, and encrypt file data."""
+    """
+    Helper function to prepare file data for upload.
+    Returns a tuple (data_or_stream, is_stream).
+    If encrypt is True, it returns (encrypted_bytes, False).
+    If encrypt is False, it returns (throttled_stream, True).
+    """
     try:
         limit_bps = throttler.parse_speed_limit(limit_str)
     except ValueError as e:
         log.error(e)
-        return None
+        return None, False
 
-    with open(filepath, 'rb') as f:
-        throttled_stream = throttler.ThrottledReader(f, limit_bps)
-        if limit_bps > 0:
-            log.info(f"Reading file with a speed limit of {limit_str}...")
-        original_data = throttled_stream.read()
+    f = open(filepath, 'rb')
+    throttled_stream = throttler.ThrottledReader(f, limit_bps)
+    if limit_bps > 0:
+        log.info(f"Reading file with a speed limit of {limit_str}...")
 
     if encrypt:
+        # Encryption currently requires reading the whole file into memory.
         log.info(f"Encrypting file '{os.path.basename(filepath)}'...")
+        original_data = throttled_stream.read()
+        f.close()
         encryption_key = encryption.derive_key(secret_key)
-        return encryption.encrypt(original_data, encryption_key)
-    return original_data
+        return encryption.encrypt(original_data, encryption_key), False
+    else:
+        # Return the stream directly. The caller is responsible for closing the file (via the stream).
+        # We need to make sure the file isn't closed prematurely.
+        # But wait, ThrottledReader wraps f. If we return ThrottledReader, we should rely on caller to close it?
+        # Or we rely on garbage collection? Better be explicit.
+        # Ideally ThrottledReader should support context manager or close().
+        # ThrottledReader doesn't implement close(), but it proxies attrs. So f.close() works.
+        return throttled_stream, True
+
+class HashingStreamReader:
+    """Wrapper to calculate checksum while reading stream."""
+    def __init__(self, stream):
+        self._stream = stream
+        self._hasher = hashlib.sha256()
+        self._size = 0
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        if data:
+            self._hasher.update(data)
+            self._size += len(data)
+        return data
+
+    def get_checksum(self):
+        return self._hasher.hexdigest()
+
+    def get_size(self):
+        return self._size
+
+    def close(self):
+        if hasattr(self._stream, 'close'):
+            self._stream.close()
 
 def _list_files_logic(log, user_id, username, path):
     """Core logic to list files for a given user and path."""
@@ -233,12 +271,23 @@ def _perform_upload(log, local_path, remote_filename, secret_key, encrypt, tags,
         cfg = config.get_config()
         limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
 
-        file_data_to_upload = _process_file_data(log, local_path, secret_key, limit_str, encrypt)
-        if file_data_to_upload is None: return
+        file_data, is_stream = _process_file_data(log, local_path, secret_key, limit_str, encrypt)
+        if file_data is None: return
 
-        storage_path = storage.save(file_data_to_upload)
-        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
-        total_size = len(file_data_to_upload)
+        if is_stream:
+            # Unencrypted: Stream upload
+            hashing_stream = HashingStreamReader(file_data)
+            try:
+                storage_path = storage.save_from_stream(hashing_stream)
+                final_checksum = hashing_stream.get_checksum()
+                total_size = hashing_stream.get_size()
+            finally:
+                hashing_stream.close()
+        else:
+            # Encrypted: Bytes upload
+            storage_path = storage.save(file_data)
+            final_checksum = hashlib.sha256(file_data).hexdigest()
+            total_size = len(file_data)
 
         cursor.execute('INSERT INTO files (filename, user_id) VALUES (?, ?)', (remote_filename, user_id))
         file_id = cursor.lastrowid
@@ -291,12 +340,23 @@ def _update_logic(log, user_id, username, filename, new_filepath, secret_key, en
         cfg = config.get_config()
         limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
 
-        file_data_to_upload = _process_file_data(log, new_filepath, secret_key, limit_str, encrypt)
-        if file_data_to_upload is None: raise Exception("File processing failed.")
+        file_data, is_stream = _process_file_data(log, new_filepath, secret_key, limit_str, encrypt)
+        if file_data is None: raise Exception("File processing failed.")
 
-        storage_path = storage.save(file_data_to_upload)
-        final_checksum = hashlib.sha256(file_data_to_upload).hexdigest()
-        total_size = len(file_data_to_upload)
+        if is_stream:
+            # Unencrypted: Stream upload
+            hashing_stream = HashingStreamReader(file_data)
+            try:
+                storage_path = storage.save_from_stream(hashing_stream)
+                final_checksum = hashing_stream.get_checksum()
+                total_size = hashing_stream.get_size()
+            finally:
+                hashing_stream.close()
+        else:
+            # Encrypted: Bytes upload
+            storage_path = storage.save(file_data)
+            final_checksum = hashlib.sha256(file_data).hexdigest()
+            total_size = len(file_data)
 
         cursor.execute(
             'INSERT INTO file_versions (file_id, version_number, storage_path, size, checksum, is_encrypted) VALUES (?, ?, ?, ?, ?, ?)',
@@ -387,33 +447,12 @@ def _perform_download(log, filename, output_path, secret_key, limit, version, us
             return False
 
     storage = LocalStorage()
-    file_data = storage.load(version_record['storage_path'])
-    if not file_data:
-        log.error(f"Error: File version data for '{filename}' (Version {version_record['version_number']}) is missing from storage.")
-        conn.close()
-        return False
 
-    downloaded_checksum = hashlib.sha256(file_data).hexdigest()
-    if downloaded_checksum != version_record['checksum']:
-        log.error(f"Error: Checksum mismatch for '{filename}' (Version {version_record['version_number']}). The downloaded file may be corrupt.")
-        conn.close()
-        return False
-
-    decrypted_data = None
-    if version_record['is_encrypted']:
-        if not secret_key:
-            log.error(f"File '{filename}' is encrypted. Please provide the --secret-key to decrypt it.")
-            conn.close()
-            return False
-        try:
-            encryption_key = encryption.derive_key(secret_key)
-            decrypted_data = encryption.decrypt(file_data, encryption_key)
-        except ValueError as e:
-            log.error(f"Decryption failed for '{filename}': {e}")
-            conn.close()
-            return False
-    else:
-        decrypted_data = file_data
+    # Checksum verification (still need to read whole file or stream it?)
+    # If we stream, we should probably verify checksum as we go or at the end.
+    # But if we stream directly to output, and checksum fails at the end, we left a corrupt file.
+    # Typically, you download to temp file, verify, then move.
+    # For now, let's keep it simple: stream and verify on the fly?
 
     cfg = config.get_config()
     limit_str = limit or cfg.get('transfer', 'default_limit', fallback=None)
@@ -428,16 +467,87 @@ def _perform_download(log, filename, output_path, secret_key, limit, version, us
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
-    with open(output_path, 'wb') as f:
-        data_stream = io.BytesIO(decrypted_data)
-        throttled_stream = throttler.ThrottledReader(data_stream, limit_bps)
-        with tqdm(total=len(decrypted_data), unit='B', unit_scale=True, desc=f"Downloading {filename} v{version_record['version_number']}") as pbar:
-            while True:
-                chunk = throttled_stream.read(4096)
-                if not chunk:
-                    break
-                f.write(chunk)
-                pbar.update(len(chunk))
+    try:
+        if version_record['is_encrypted']:
+             # Encrypted: Load all, decrypt, write (Throttle handled inside download loop if we implemented it,
+             # but here current logic loads all).
+             # To improve this, we would need to fix encryption to support streams.
+             # For now, we stick to memory for encrypted files as per plan.
+             file_data = storage.load(version_record['storage_path'])
+             if not file_data:
+                log.error(f"Error: File version data for '{filename}' is missing.")
+                conn.close()
+                return False
+
+             downloaded_checksum = hashlib.sha256(file_data).hexdigest()
+             if downloaded_checksum != version_record['checksum']:
+                 log.error(f"Error: Checksum mismatch. The file may be corrupt.")
+                 conn.close()
+                 return False
+
+             if not secret_key:
+                 log.error(f"File '{filename}' is encrypted. Please provide --secret-key.")
+                 conn.close()
+                 return False
+
+             try:
+                 encryption_key = encryption.derive_key(secret_key)
+                 decrypted_data = encryption.decrypt(file_data, encryption_key)
+             except ValueError as e:
+                 log.error(f"Decryption failed: {e}")
+                 conn.close()
+                 return False
+
+             with open(output_path, 'wb') as f:
+                 data_stream = io.BytesIO(decrypted_data)
+                 throttled_stream = throttler.ThrottledReader(data_stream, limit_bps)
+                 with tqdm(total=len(decrypted_data), unit='B', unit_scale=True, desc=f"Downloading {filename} v{version_record['version_number']}") as pbar:
+                    while True:
+                        chunk = throttled_stream.read(4096)
+                        if not chunk: break
+                        f.write(chunk)
+                        pbar.update(len(chunk))
+
+        else:
+             # Unencrypted: Stream from storage
+             file_stream = storage.load_stream(version_record['storage_path'])
+             if not file_stream:
+                 log.error(f"Error: File version data for '{filename}' is missing.")
+                 conn.close()
+                 return False
+
+             try:
+                 throttled_stream = throttler.ThrottledReader(file_stream, limit_bps)
+                 hasher = hashlib.sha256()
+
+                 # We can't know the exact size if we just have a stream (unless we trust DB size)
+                 total_size = version_record['size']
+
+                 with open(output_path, 'wb') as f, tqdm(total=total_size, unit='B', unit_scale=True, desc=f"Downloading {filename} v{version_record['version_number']}") as pbar:
+                     while True:
+                         chunk = throttled_stream.read(4096)
+                         if not chunk:
+                             break
+                         hasher.update(chunk)
+                         f.write(chunk)
+                         pbar.update(len(chunk))
+
+                 if hasher.hexdigest() != version_record['checksum']:
+                     log.error("Error: Checksum mismatch. The downloaded file may be corrupt.")
+                     # Should we delete the potentially corrupt file? Yes.
+                     os.remove(output_path)
+                     conn.close()
+                     return False
+
+             finally:
+                 file_stream.close()
+
+    except Exception as e:
+        log.error(f"Error downloading file: {e}")
+        conn.close()
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        return False
 
     click.echo(f"File '{filename}' (Version {version_record['version_number']}) downloaded successfully to '{output_path}'.")
     log.info(f"File '{filename}' (Version {version_record['version_number']}) downloaded successfully to '{output_path}'.")

@@ -72,6 +72,14 @@ class LocalStorage(Storage):
             f.write(data)
         return storage_filename
 
+    def save_from_stream(self, stream):
+        """Saves data from a file-like object to a file with a unique name."""
+        storage_filename = str(uuid.uuid4())
+        filepath = os.path.join(UPLOADS_DIR, storage_filename)
+        with open(filepath, 'wb') as f:
+            shutil.copyfileobj(stream, f)
+        return storage_filename
+
     def load(self, storage_path: str):
         """Loads data from a file in the uploads directory given its unique storage path."""
         filepath = os.path.join(UPLOADS_DIR, storage_path)
@@ -79,6 +87,13 @@ class LocalStorage(Storage):
             return None
         with open(filepath, 'rb') as f:
             return f.read()
+
+    def load_stream(self, storage_path: str):
+        """Returns a file-like object for reading the file given its unique storage path."""
+        filepath = os.path.join(UPLOADS_DIR, storage_path)
+        if not os.path.exists(filepath):
+            return None
+        return open(filepath, 'rb')
 
     def delete(self, storage_path: str):
         """Deletes a file from the uploads directory given its unique storage path."""
